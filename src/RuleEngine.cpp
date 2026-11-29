@@ -2,7 +2,9 @@
 #include <ArduinoLog.h>
 #include <projdefs.h>
 
-RuleEngine::RuleEngine() noexcept {
+RuleEngine::RuleEngine() noexcept
+     : _heatingProgress(0)
+     , _heatPumpRequests(0) {
     _commandQueue = xQueueCreate(20, sizeof(Command));
 }
 
@@ -130,6 +132,22 @@ void RuleEngine::onProcessCommand() {
                 _activeRulesMask = activeRuleMask;            
                 break;
             }
+            case CMD_BOILER_PROGRESS: {
+                    int progress = cmd.data;
+                    if (progress < 0) {
+                        Log.warningln("[RULE_ENGINE] Received error code %d for boiler progress, check boiler status!", progress);
+                        _heatingProgress = 0xffff;
+                    } else {
+                        _heatingProgress = static_cast<uint16_t>(progress);
+                    }
+                    Log.verboseln("[RULE_ENGINE] Updated heating progress to %d", _heatingProgress);                
+                }
+                break;
+
+            case CMD_HEAT_PUMP_REQUESTS:
+                _heatPumpRequests = static_cast<uint16_t>(cmd.data);
+                Log.verboseln("[RULE_ENGINE] Updated heat pump requests count to %d", _heatPumpRequests);
+                break;
 
             default:
                 for (auto& slot : _rules) {

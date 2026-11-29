@@ -33,4 +33,7 @@ enum CommandID : uint16_t {
 
     CMD_TOP_SENSOR_ERROR        = 201,
     CMD_BOTTOM_SENSOR_ERROR     = 202,
+
+    CMD_BOILER_PROGRESS         = 300,
+    CMD_HEAT_PUMP_REQUESTS      = 301,
 };

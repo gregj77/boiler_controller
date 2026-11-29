@@ -6,6 +6,8 @@
 #define BOTTOM_TANK_TEMP_REGISTER 1
 #define BOILER_CONTROL_REGISTER 2 
 #define ACTIVE_RULES_MASK_REGISTER 3
+#define BOILER_PROGRESS_REGISTER 4
+#define HEAT_PUMP_REQUESTS_REGISTER 5
 #define DEVICE_ID_REGISTER 21
 
 #define CMD_TYPE_REG 1000
@@ -44,6 +46,8 @@ void ModbusDriver::initializeTaskLoop() {
     _serialPort.addIreg(BOTTOM_TANK_TEMP_REGISTER);
     _serialPort.addIreg(BOILER_CONTROL_REGISTER); 
     _serialPort.addIreg(ACTIVE_RULES_MASK_REGISTER); 
+    _serialPort.addIreg(BOILER_PROGRESS_REGISTER);
+    _serialPort.addIreg(HEAT_PUMP_REQUESTS_REGISTER);
     
     _serialPort.addHreg(DEVICE_ID_REGISTER, 0);
     _serialPort.addHreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
@@ -136,4 +140,9 @@ uint16_t ModbusDriver::packBoilerData(float outputTemp, bool relayOn) const {
     uint16_t rawRelay = relayOn ? 10000 : 0;  
 
     return rawTemp + rawRelay;
+}
+
+void ModbusDriver::onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests) {
+    _serialPort.Ireg(BOILER_PROGRESS_REGISTER, heatingProgress);
+    _serialPort.Ireg(HEAT_PUMP_REQUESTS_REGISTER, heatPumpRequests);
 }

@@ -39,6 +39,8 @@ private:
     std::vector<RuleSlot> _rules;
     uint32_t _lastTick;
     uint16_t _activeRulesMask;
+    uint16_t _heatingProgress;
+    uint16_t _heatPumpRequests;
 
     void onCheckTimers();
     void onProcessCommand();
@@ -59,6 +61,8 @@ public:
     void registerRule(std::unique_ptr<IRule> rule, bool active);
 
     uint16_t getActiveRulesMask() const { return _activeRulesMask; };
+    uint16_t getHeatingProgress() const { return _heatingProgress; };
+    uint16_t getHeatPumpRequests() const { return _heatPumpRequests; };
 
     RuleEngine(const RuleEngine&) = delete;
     RuleEngine(RuleEngine&&) = delete;

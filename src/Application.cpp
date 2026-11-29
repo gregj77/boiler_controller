@@ -94,4 +94,6 @@ void Application::processLoop() {
         Log.noticeln("[APP] Active rules mask changed");
         _sensors.requireSensorUpdate();
     }
+
+    _commDriver.onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
 }

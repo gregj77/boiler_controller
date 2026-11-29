@@ -17,7 +17,7 @@ class HeatPumpControlRule final : public IRule {
 
         std::vector<HeatPumpRequest> _activeRequests;
 
-        void addHeatPumpRequest(uint16_t ruleId);
+        void addHeatPumpRequest(uint16_t ruleId, ICommandDispatcher& dispatcher);
         void removeHeatPumpRequest(uint16_t ruleId);
 
     public:
@@ -33,4 +33,5 @@ class HeatPumpControlRule final : public IRule {
 
         void processCommand(const Command& cmd, ICommandDispatcher& dispatcher) override;
         void onStop(ICommandDispatcher& dispatcher) override;
+        void onTimer(ICommandDispatcher& dispatcher) override;
 };

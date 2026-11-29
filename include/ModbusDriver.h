@@ -30,6 +30,7 @@ class ModbusDriver final {
         void onNewTankTopTemperature(float temperatureReading, TempReading ledStatus);
         void onNewTankBottomTemperature(float temperatureReading, TempReading ledStatus);
         void onBoilerStatusChanged(float outputTemp, bool relayOn); 
+        void onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests);
 
         void initializeTaskLoop();
 

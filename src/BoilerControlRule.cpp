@@ -5,6 +5,7 @@
 #include "BoilerController.h"
 #include "ICommandDispatcher.h"
 #include "RuleSetup.h"
+#include "Utils.h"
 
 BoilerControlRule::BoilerControlRule(BoilerController& boilerController) noexcept
 : _boilerController(boilerController) { 
@@ -71,22 +72,26 @@ void BoilerControlRule::onTimer(ICommandDispatcher& dispatcher) {
             _currentOutputTemperature = std::max(_targetTemperature, _currentOutputTemperature - RAMP_STEP);
         }
         _boilerController.setOutputTemperature(_currentOutputTemperature);
+
     }
+
+    int progress = utils::calculateProgress(_lastMeasuredTemp, _targetTemperature, _tempAtStartOfHeating);
 
     if (_targetTemperature < IDLE_TEMP) { 
         // no sensor data
         if (now - _lastSensorUpdate > SENSOR_TIMEOUT_MS) {
             stop("Sensor communication timeout!");
-            return;
-        }
-
-        // no heating progress
+            progress = -1;
+        } 
+         // no heating progress
         if (now - _heatingStartTime > EFFICIENCY_TIMEOUT_MS) {
             if (_lastMeasuredTemp - _tempAtStartOfHeating < 1.5f) {
                 stop("Boiler efficiency fault - temperature not rising!");
+                progress = -2;
             }
         }
     }    
+    dispatcher.dispatchCommand({CMD_BOILER_PROGRESS, progress});
 }
 
 void BoilerControlRule::onStop(ICommandDispatcher& dispatcher) {

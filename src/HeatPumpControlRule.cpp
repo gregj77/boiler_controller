@@ -4,7 +4,7 @@
 #include "HeatPumpControlRule.h"
 #include "BoilerController.h"
 #include "RuleEngine.h"
-
+#include "Utils.h"
 
 HeatPumpControlRule::HeatPumpControlRule(BoilerController& boilerController) noexcept
 : _boilerController(boilerController) {
@@ -15,6 +15,7 @@ void HeatPumpControlRule::onStop(ICommandDispatcher& dispatcher) {
     Log.noticeln("[BOILER_RULE] Stopping rule, clearing all heat pump requests and turning off heat pump");
     _activeRequests.clear();
     _boilerController.toggleHeatPump(false);
+    dispatcher.dispatchCommand({CMD_HEAT_PUMP_REQUESTS, 0});    
 }
 
 void HeatPumpControlRule::processCommand(const Command& cmd, ICommandDispatcher& dispatcher) {
@@ -22,7 +23,7 @@ void HeatPumpControlRule::processCommand(const Command& cmd, ICommandDispatcher&
     switch (cmd.id)
     {
     case CMD_RELAY_CTRL_ON:
-        addHeatPumpRequest(cmd.data);
+        addHeatPumpRequest(cmd.data, dispatcher);
         break;
     case CMD_RELAY_CTRL_OFF:
         removeHeatPumpRequest(cmd.data);
@@ -37,7 +38,7 @@ void HeatPumpControlRule::processCommand(const Command& cmd, ICommandDispatcher&
     }
 }
 
-void HeatPumpControlRule::addHeatPumpRequest(uint16_t ruleId) {
+void HeatPumpControlRule::addHeatPumpRequest(uint16_t ruleId, ICommandDispatcher& dispatcher) {
     auto it = std::find(_activeRequests.begin(), _activeRequests.end(), ruleId);
     
     if (it != _activeRequests.end()) {
@@ -50,6 +51,7 @@ void HeatPumpControlRule::addHeatPumpRequest(uint16_t ruleId) {
 
     Log.infoln("[BOILER_RULE] Heat pump activated due to new request");
     _boilerController.toggleHeatPump(true);
+    onTimer(dispatcher); 
 }
 
 void HeatPumpControlRule::removeHeatPumpRequest(uint16_t ruleId) {    
@@ -59,4 +61,11 @@ void HeatPumpControlRule::removeHeatPumpRequest(uint16_t ruleId) {
         Log.infoln("[BOILER_RULE] Heat pump deactivated as all requests have expired");
         _boilerController.toggleHeatPump(false);
     }
+}
+
+void HeatPumpControlRule::onTimer(ICommandDispatcher& dispatcher) {
+    dispatcher.dispatchCommand({CMD_HEAT_PUMP_REQUESTS, static_cast<int32_t>(_activeRequests.size())});    
+    if (!_activeRequests.empty()) {
+        dispatcher.registerTimer(*this, 60000, false);
+    }   
 }
