@@ -23,10 +23,8 @@ class ModbusDriver final {
         RuleEngine& _ruleEngine;
         ParameterRegistry& _parameterRegistry;
 
-        // Shadow copy of the last value this driver pushed into each config holding
-        // register.  It lets syncConfigRegisters() tell a genuine Modbus master write
-        // apart from an internal registry change (e.g. CMD_CLEAR_CONFIG reverting a
-        // parameter to its default) so a stale register value is never re-applied.
+        // Last value this driver pushed into each config register; tells a master write
+        // apart from an internal registry change (e.g. CMD_CLEAR_CONFIG).
         uint16_t _lastConfigHw[MAX_CONFIG_PARAMETERS] = {};
 
     public:
