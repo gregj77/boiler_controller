@@ -8,6 +8,7 @@
 #define ACTIVE_RULES_MASK_REGISTER 3
 #define BOILER_PROGRESS_REGISTER 4
 #define HEAT_PUMP_REQUESTS_REGISTER 5
+#define ENABLED_RULES_MASK_REGISTER 6
 #define DEVICE_ID_REGISTER 21
 
 #define CMD_TYPE_REG 1000
@@ -48,6 +49,7 @@ void ModbusDriver::initializeTaskLoop() {
     _serialPort.addIreg(ACTIVE_RULES_MASK_REGISTER); 
     _serialPort.addIreg(BOILER_PROGRESS_REGISTER);
     _serialPort.addIreg(HEAT_PUMP_REQUESTS_REGISTER);
+    _serialPort.addIreg(ENABLED_RULES_MASK_REGISTER);
     
     _serialPort.addHreg(DEVICE_ID_REGISTER, 0);
     _serialPort.addHreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
@@ -70,6 +72,7 @@ void ModbusDriver::onSerialDataReceived() {
             if (event.type == UART_DATA) {
                 if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {                      
                     _serialPort.Ireg(ACTIVE_RULES_MASK_REGISTER, _ruleEngine.getActiveRulesMask());
+                    _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
                     // fix device id to always contain slave id
                     _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
                     _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());

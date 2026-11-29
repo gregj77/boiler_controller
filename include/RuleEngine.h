@@ -39,6 +39,7 @@ private:
     std::vector<RuleSlot> _rules;
     uint32_t _lastTick;
     uint16_t _activeRulesMask;
+    uint16_t _enabledRulesMask;
     uint16_t _heatingProgress;
     uint16_t _heatPumpRequests;
 
@@ -61,6 +62,7 @@ public:
     void registerRule(std::unique_ptr<IRule> rule, bool active);
 
     uint16_t getActiveRulesMask() const { return _activeRulesMask; };
+    uint16_t getEnabledRulesMask() const { return _enabledRulesMask; };
     uint16_t getHeatingProgress() const { return _heatingProgress; };
     uint16_t getHeatPumpRequests() const { return _heatPumpRequests; };
 

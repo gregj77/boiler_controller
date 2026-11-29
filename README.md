@@ -1,1 +1,440 @@
 # boiler_controller
+
+ESP32-S3 firmware for a **domestic hot-water (DHW) tank controller**. It reads
+two NTC thermistors (top and bottom of the tank), drives a boiler through an SPI
+digital potentiometer, switches a heat-pump relay, and exposes everything over
+**Modbus RTU (RS485)**. A small in-house **rule engine** runs several heating
+strategies (minimum temperature, PV surplus, hot-water boost, legionella cycle,
+etc.) on top of the sensor and actuator layers.
+
+---
+
+## 1. Overview
+
+The controller is the brain of a hot-water system that combines:
+
+- a **boiler** whose output temperature is set electronically via an
+  **MCP41010 digital potentiometer** (it emulates the boiler's own NTC sensor),
+- a **heat pump** enabled/disabled through a **relay**,
+- **two temperature probes** (top and bottom of the tank),
+- **three status LEDs per probe** (cold / medium / high),
+- a **Modbus RTU slave** interface (ID `77`) so an external PLC / SCADA /
+  home-automation system can read status and send commands.
+
+All decision logic lives in *rules*. Each rule listens to sensor events and
+emits commands such as "run the heat pump" or "set the boiler to 55 °C". Two
+aggregator rules (`HeatPumpControlRule` and `BoilerControlRule`) merge all those
+requests into the actual hardware actions, so individual rules never touch
+hardware directly.
+
+---
+
+## 2. Hardware
+
+| Item | Value |
+| :--- | :--- |
+| MCU | ESP32-S3 (WROOM-1 on `rymcu-esp32-s3-devkitc-1`) |
+| CPU | 240 MHz, dual core |
+| Flash | 16 MB, DIO mode, 80 MHz |
+| Framework | Arduino (PlatformIO `espressif32`) |
+| Console | UART0 @ 115200 baud (logging via `ArduinoLog`) |
+| Modbus bus | UART2, RS485 half-duplex @ 9600 baud, 8N1 |
+| Modbus slave ID | 77 |
+| Boiler interface | MCP41010 SPI digital pot (emulates boiler NTC) + relay for heat pump |
+| Sensors | 2× NTC 10 kΩ thermistor, β = 3950 |
+
+### Pin mapping
+
+| Function | GPIO | Notes |
+| :--- | :--- | :--- |
+| NTC tank **top** | 5 | Analog input (ADC) |
+| NTC tank **bottom** | 4 | Analog input (ADC) |
+| **Relay** (heat pump) | 38 | Output, open-drain |
+| SPI **MOSI** (MCP41010) | 40 | Digital pot |
+| SPI **SCK** (MCP41010) | 41 | Digital pot |
+| SPI **CS** (MCP41010) | 42 | Digital pot (MISO unused → `-1`) |
+| RS485 **TX** | 17 | UART2 |
+| RS485 **RX** | 16 | UART2 |
+| RS485 **DIR** (RTS) | 18 | Transmit-enable, driven by UART in RS485 half-duplex mode |
+| LED top **cold** | 37 | Blue |
+| LED top **medium** | 36 | Yellow |
+| LED top **high** | 35 | Red |
+| LED bottom **cold** | 12 | Blue |
+| LED bottom **medium** | 13 | Yellow |
+| LED bottom **high** | 14 | Red |
+
+LED thresholds (`TemperatureDisplay.cpp`):
+
+| Probe | Low→Medium | Medium→High |
+| :--- | :--- | :--- |
+| Top | 35 °C | 55 °C |
+| Bottom | 25 °C | 35 °C |
+
+---
+
+## 3. Software architecture
+
+```
+                 +-------------------------------------------------+
+                 |                  Application                    |
+                 |  (wires everything together, owns all objects)  |
+                 +-------------------------------------------------+
+                     |            |                |
+      +--------------+            |                +-----------------+
+      |                           |                                  |
+      v                           v                                  v
++-------------+         +------------------+               +------------------+
+| Temperature |         |   RuleEngine     |  Commands     |  ModbusDriver    |
+| Sensor::    |  temp   | (ICommand        |<--------------| (RS485 slave 77) |
+| Sensors     |-------->|  Dispatcher)     |-------------->|  FreeRTOS task   |
+| (FreeRTOS   | callback|                  |  dispatch      |  + data mutex    |
+|  task,Core1)|         +------------------+               +------------------+
++-------------+            |        ^
+      |                    |        | dispatchCommand()
+      v                    v        |
++-------------+      +-------------------------------+      +------------------+
+| Temperature |      |           Rules               |      | BoilerController |
+| Display     |      | MinTemp, HighProductionYield, |      |  (MCP41010 SPI + |
+| (3 LEDs)    |      | HotWaterBoost, Legionella,    |----->|   relay)         |
++-------------+      | LowTempBoost, HeatPumpControl,|      +------------------+
+                     | BoilerControl                 |              ^
+                     +-------------------------------+              |
+                              HeatPumpControlRule / BoilerControlRule
+                              are the only rules that touch hardware
+```
+
+### Components
+
+| Component | Files | Responsibility |
+| :--- | :--- | :--- |
+| `Application` | `Application.h/.cpp` | Root object. Constructs and owns every subsystem, registers the rules, wires callbacks, runs the main loop. |
+| `TemperatureSensor` | `TemperatureSensor.h/.cpp` | Reads an NTC via ADC, converts resistance → temperature with the Steinhart–Hart equation, applies an exponential (alpha) filter, and fires a callback when the value changes by more than `CHANGE_DELTA`. Inner `Sensors` class runs one FreeRTOS task pinned to core 1 that reads all probes every second. |
+| `TemperatureDisplay` | `TemperatureDisplay.h/.cpp` | Drives 3 LEDs (cold/medium/high) for one probe and returns a `TempReading` enum (`High=3, Medium=2, Low=1, Error=5`). |
+| `RuleEngine` | `RuleEngine.h/.cpp` | Command dispatcher + scheduler. Holds a FreeRTOS command queue, the list of `RuleSlot`s, per-rule timers, and the aggregate state (active-rule mask, heating progress, heat-pump request count). |
+| `IRule` / `ICommandDispatcher` | `IRule.h`, `ICommandDispatcher.h` | Interfaces for rules and for the object that dispatches commands / timers. |
+| `RuleSetup.h` | `RuleSetup.h` | `Command` struct, `CommandID` enum, and command-ID ranges. The shared vocabulary between rules. |
+| `BoilerController` | `BoilerController.h/.cpp` | Sets the boiler output temperature on the MCP41010 (maps °C → NTC resistance → 0–255 pot steps) and toggles the heat-pump relay. Fires a status callback. |
+| `ModbusDriver` | `ModbusDriver.h/.cpp` | RS485/Modbus RTU slave. Owns a FreeRTOS task reading UART events, keeps the input/holding registers up to date, decodes incoming commands, and dispatches them to the `RuleEngine`. A mutex (`_dataLock`) guards register access. |
+| Rules | `*Rule.h/.cpp` in `src/` and `include/` | Individual heating strategies (see §4). |
+
+### Concurrency model
+
+- **Arduino `setup()`/`loop()`** run on core 1 (`ARDUINO_RUNNING_CORE=1`).
+- **`ModbusTask`** (`ModbusDriver`) — FreeRTOS task, priority 10, reads UART events and dispatches commands.
+- **`TempReading`** (`TemperatureSensor::Sensors`) — FreeRTOS task pinned to core 1, priority 1, samples both probes every 1000 ms.
+- **`RuleEngine::processCommands()`** is called from `loop()`; it (a) checks rule timers and (b) dequeues exactly one command per pass (`xQueueReceive` with a 1 s timeout).
+- Cross-thread access to Modbus registers is serialised with `_dataLock` (`xSemaphoreCreateMutex`).
+- Logging uses the `ArduinoLog` library at `LOG_LEVEL_VERBOSE` on `Serial`.
+
+### Data flow (a typical heating request)
+
+1. `TempReading` task samples the top NTC → `TemperatureSensor` filters it → callback `Application::handleTopTemp`.
+2. `Application` updates the display LEDs, writes the packed value to Modbus input register 0, and dispatches `CMD_NOTIFY_TEMP_TOP` (temp × 100) into the rule queue.
+3. On the next `loop()`, `RuleEngine` delivers the command to every active rule.
+4. A rule (e.g. `MinTemperatureRule`) decides the tank is too cold and dispatches `CMD_RELAY_CTRL_ON`.
+5. `HeatPumpControlRule` receives that, adds a request, and calls `BoilerController::toggleHeatPump(true)`.
+6. `BoilerController` fires its status callback → `Application::handleBoilerStatusChange` → `ModbusDriver::onBoilerStatusChanged` updates input register 2.
+
+---
+
+## 4. Rule engine and rules
+
+### How the engine works
+
+- Each rule implements `IRule` and has a **bitmask ID** (`getId()`).
+- Rules are registered in `Application`'s constructor with a default on/off flag.
+- Every rule can implement these hooks:
+  - `onInit(dispatcher)` — called when the rule is (re)activated; register timers and send initial requests here.
+  - `processCommand(cmd, dispatcher)` — called for every command that is not handled by the engine itself.
+  - `onTimer(dispatcher)` — called when the rule's registered timer expires.
+  - `onStop(dispatcher)` — called when the rule is deactivated; **must release all requests it made**.
+- Rules communicate only through `dispatcher.dispatchCommand({id, data})` — never directly with hardware or other rules.
+- A rule's active state is mirrored in `_activeRulesMask` (Modbus input register 3) and the user's
+  enable intent in `_enabledRulesMask` (Modbus input register 6) — see §5 for the difference.
+
+### Rule inventory
+
+| Rule | ID (bit) | Default | Class of action | Behaviour |
+| :--- | :--- | :--- | :--- | :--- |
+| `MinTemperatureRule` | `1` | **ON** | heat pump | Turns the heat pump on when the top temperature drops to ≤ 35 °C; turns it off again at ≥ 45 °C. |
+| `HighProductionYieldRule` | `2` | **ON** | heat pump | Watches the energy balance. When PV surplus reaches ≤ −700 W (exporting) for 5 min, runs the heat pump until the tank reaches 58 °C, grid import exceeds 1000 W, or the watchdog (3 min without balance data) fires. Minimum run time 30 min. |
+| `HotWaterBoostRule` | `4` | OFF | boiler | One-shot boost: requests 65 °C, then turns the boiler off and disables itself when 65 °C is reached. |
+| `LegionellaRule` | `8` | OFF | boiler | Anti-legionella cycle: requests 75 °C, waits until the top reaches ≥ 70 °C, holds that for 15 min, then turns the boiler off and disables itself. Restarts warm-up if the temperature drops ≤ 65 °C during the hold. |
+| `LowTemperatureBoostRule` | `16` | **ON** | boiler | Requests 35 °C when the top drops to ≤ 30 °C; cancels at ≥ 36 °C. |
+| `HeatPumpControlRule` | `1<<14` | **ON** | **hardware** | Aggregates all `CMD_RELAY_CTRL_ON/OFF` requests (keyed by requesting rule ID). Runs the relay while at least one request is active. Reports the request count. |
+| `BoilerControlRule` | `1<<15` | **ON** | **hardware** | Aggregates all `CMD_BOILER_*` temperature requests, picks the **highest** requested temperature, and ramps the boiler output toward it at 0.2 °C/s. Also computes heating progress and applies safety timeouts (see below). |
+
+### Safety behaviour in `BoilerControlRule`
+
+- **Sensor timeout (15 min):** if no `CMD_NOTIFY_TEMP_TOP` arrives, the boiler is stopped to avoid overheating.
+- **Efficiency timeout (30 min):** if the measured top temperature has not risen by ≥ 1.5 °C within 30 min of starting a heating cycle, the boiler is stopped (assumed boiler fault).
+- **Sensor error:** on `CMD_TOP_SENSOR_ERROR` / `CMD_BOTTOM_SENSOR_ERROR` the rule disables itself and the boiler is driven to idle (`90 °C` = off sentinel).
+- Heating progress is reported as 0–100, or `0xFFFF` when a safety stop occurred.
+
+### Enabling / disabling rules remotely
+
+Send the `CMD_SET_RULES_MASK` command (ID `1`) with the desired bitmask as the command data. The engine then calls `onInit` on newly enabled rules and `onStop` on newly disabled ones. The two aggregator rules use the high bits (`1<<14`, `1<<15`), so a typical mask keeps them set.
+
+The requested mask is stored as the **enabled-rules mask** (input register 6); the **active-rules mask** (input register 3) then tracks which of those are actually running. When a rule later self-terminates, only register 3 changes — register 6 keeps reflecting your intent.
+
+---
+
+## 5. Modbus interface
+
+The device is a **Modbus RTU slave**, address **77**, on RS485 (UART2, 9600 8N1).
+
+### Input registers (function code 04 — read)
+
+| Address | Name | Description |
+| :--- | :--- | :--- |
+| 0 | `TOP_TANK_TEMP_REGISTER` | Top probe, packed: `(status × 10000) + (temp × 10)` |
+| 1 | `BOTTOM_TANK_TEMP_REGISTER` | Bottom probe, packed: `(status × 10000) + (temp × 10)` |
+| 2 | `BOILER_CONTROL_REGISTER` | Boiler, packed: `(relayOn × 10000) + (outputTemp × 10)` |
+| 3 | `ACTIVE_RULES_MASK_REGISTER` | Rules **currently running** in the engine (drops when a rule self-terminates) |
+| 4 | `BOILER_PROGRESS_REGISTER` | Heating progress 0–100, or `0xFFFF` on safety stop |
+| 5 | `HEAT_PUMP_REQUESTS_REGISTER` | Number of active heat-pump requests |
+| 6 | `ENABLED_RULES_MASK_REGISTER` | Rules the **user has enabled** (intent; survives self-termination) |
+
+**`status` field** (LED/readout state): `3 = High`, `2 = Medium`, `1 = Low`, `5 = Error`.
+
+**Decoding a temperature register:**
+
+```
+status = value / 10000
+temp   = (value % 10000) / 10.0    // °C
+```
+
+Example: value `3456` → status `3` (High), temperature `45.6 °C`.
+
+### Enabled vs Active rules mask
+
+Two separate registers expose rule state, and they mean different things:
+
+| Register | Name | Answers the question | Changes when… |
+| :--- | :--- | :--- | :--- |
+| 6 | **Enabled** rules mask | *"Which rules did the user ask for?"* | A `CMD_SET_RULES_MASK` command is received, or at boot from the rules registered as active. |
+| 3 | **Active** rules mask | *"Which rules is the engine actually running right now?"* | The above, **plus** when a rule terminates itself (safety trip, cycle complete) via `disableRule()`. |
+
+- A rule can be **enabled but not active**: the user enabled it, but the rule has since self-terminated
+  (e.g. `LegionellaRule` after finishing its cycle, `BoilerControlRule` after a safety timeout).
+- A rule is **never active unless enabled**: the active set is always a subset of the enabled set.
+
+**Example:** the user enables Legionella (bit `8`). While the cycle runs, both masks have bit `8` set.
+When the cycle finishes and the rule disables itself:
+
+```
+Enabled mask (reg 6):  ... 1 ...   (bit 8 still set — the user still wants it)
+Active  mask (reg 3):  ... 0 ...   (bit 8 cleared — it is no longer running)
+```
+
+Bits not covered by any registered rule are filtered out of both masks, so an unknown bit
+sent in `CMD_SET_RULES_MASK` will not appear in the enabled mask.
+
+### Holding registers (function code 03/06/16)
+
+| Address | Name | Description |
+| :--- | :--- | :--- |
+| 21 | `DEVICE_ID_REGISTER` | Constant `0` |
+| 22 | `DEVICE_ID_REGISTER + 1` | Slave ID (77) — always kept in sync |
+| 1000 | `CMD_TYPE_REG` | Command ID to execute (write here to send a command) |
+| 1001 | `CMD_HIGH_REG` | High 16 bits of the command's 32-bit signed data |
+| 1002 | `CMD_LOW_REG` | Low 16 bits of the command's 32-bit signed data |
+
+### Sending a command
+
+1. Write the command **ID** to register `1000`.
+2. Write the 32-bit data **high word** to `1001` and **low word** to `1002`
+   (for small values, high word = `0`, low word = value).
+3. The `ModbusTask` picks it up on the next UART event, reassembles the command,
+   clears all three registers back to `0`, and dispatches it to the `RuleEngine`.
+
+> The registers are auto-cleared after processing, so write all three before the
+> slave is polled, or expect to resend.
+
+### Command ID reference (`RuleSetup.h`)
+
+| ID | Name | Meaning |
+| :--- | :--- | :--- |
+| 1 | `CMD_SET_RULES_MASK` | Set the active-rules bitmask (data = mask) |
+| 10 | `CMD_RELAY_CTRL_ON` | Request heat-pump on (data = requesting rule ID) |
+| 11 | `CMD_RELAY_CTRL_OFF` | Request heat-pump off (data = requesting rule ID) |
+| 25 | `CMD_BOILER_25_DEGREES` | Request boiler 25 °C (data = requesting rule ID) |
+| 35 | `CMD_BOILER_35_DEGREES` | Request boiler 35 °C |
+| 45 | `CMD_BOILER_45_DEGREES` | Request boiler 45 °C |
+| 55 | `CMD_BOILER_55_DEGREES` | Request boiler 55 °C |
+| 65 | `CMD_BOILER_65_DEGREES` | Request boiler 65 °C |
+| 75 | `CMD_BOILER_75_DEGREES` | Request boiler 75 °C |
+| 90 | `CMD_BOILER_OFF` | Cancel the caller's boiler temperature request |
+| 100 | `CMD_NOTIFY_TEMP_TOP` | (internal) new top temperature, data = temp × 100 |
+| 101 | `CMD_NOTIFY_TEMP_BOTTOM` | (internal) new bottom temperature, data = temp × 100 |
+| 102 | `CMD_NOTIFY_ENERGY_BALANCE` | (internal/external) grid power balance in W (negative = export) |
+| 201 | `CMD_TOP_SENSOR_ERROR` | (internal) top sensor failure |
+| 202 | `CMD_BOTTOM_SENSOR_ERROR` | (internal) bottom sensor failure |
+| 300 | `CMD_BOILER_PROGRESS` | (internal) heating progress report |
+| 301 | `CMD_HEAT_PUMP_REQUESTS` | (internal) heat-pump request count report |
+
+To feed the PV/energy logic from an external meter, send `CMD_NOTIFY_ENERGY_BALANCE`
+(ID `102`) with the signed 32-bit balance in watts via the command registers.
+
+---
+
+## 6. Building and flashing
+
+This project uses **PlatformIO**.
+
+```bash
+# Build
+pio run
+
+# Upload to the board
+pio run -t upload
+
+# Open the serial monitor (115200 baud, with ESP32 exception decoder)
+pio device monitor
+
+# Clean
+pio run -t clean
+```
+
+The environment is `freenove_esp32_s3_wroom` (defined in `platformio.ini`):
+
+| Setting | Value |
+| :--- | :--- |
+| Platform | `espressif32` |
+| Board | `rymcu-esp32-s3-devkitc-1` |
+| Framework | `arduino` |
+| Flash | 16 MB, DIO, 80 MHz |
+| Upload speed | 460800 |
+| Monitor speed | 115200 |
+| Build type | `debug` |
+
+### Dependencies (`lib_deps`)
+
+| Library | Version | Purpose |
+| :--- | :--- | :--- |
+| `epsilonrt/Modbus-Serial` | `^2.0.5` | Modbus RTU slave implementation |
+| `thijse/ArduinoLog` | `^1.1.1` | Lightweight logging over `Serial` |
+
+---
+
+## 7. Repository layout
+
+```
+esp32_test02/
+├── platformio.ini        # PlatformIO build configuration
+├── context.md            # Older hand-written project notes (superseded by this README)
+├── src/                  # Implementation (.cpp)
+│   ├── main.cpp          # Arduino setup()/loop()
+│   ├── Application.cpp   # Top-level wiring and callbacks
+│   ├── *Rule.cpp         # Rule implementations
+│   ├── BoilerController.cpp
+│   ├── ModbusDriver.cpp
+│   ├── TemperatureSensor.cpp
+│   ├── TemperatureDisplay.cpp
+│   └── Utils.cpp
+├── include/              # Headers (.h) mirroring src/
+├── lib/                  # (empty) project-local libraries
+└── test/                 # (empty) unit tests
+```
+
+---
+
+## 8. License
+
+This project is released under the **GNU General Public License v3.0**. See
+[`LICENSE`](LICENSE) for the full text.
+
+---
+
+## 9. Notes for contributors and AI agents
+
+This section is written to make it fast to build an accurate mental model of the
+codebase and to make safe changes.
+
+### File inventory
+
+| File | Purpose |
+| :--- | :--- |
+| `src/main.cpp` | Arduino entry point; starts serial + `ArduinoLog`, constructs `Application`, forwards `loop()` to `app.processLoop()`. |
+| `include/Application.h`, `src/Application.cpp` | Owns `RuleEngine`, `ModbusDriver`, `BoilerController`, two `TemperatureDisplay`s and the `TemperatureSensor::Sensors`. Registers the 7 rules. Defines `SLAVE_ID = 77`. Bridges sensor callbacks to Modbus + rule commands. |
+| `include/IRule.h` | Abstract rule interface: `getId`, `onInit`, `onStop`, `processCommand`, `onTimer`, `getName`. |
+| `include/ICommandDispatcher.h` | Interface the engine implements: `dispatchCommand`, `registerTimer`, `disableRule`. |
+| `include/RuleSetup.h` | `Command` struct + `CommandID` enum + `CommandRange` namespaces. **Single source of truth for command IDs.** |
+| `include/RuleEngine.h`, `src/RuleEngine.cpp` | Command queue, rule slots, timers, mask management, aggregate state. |
+| `include/MinTemperatureRule.h`, `src/MinTemperatureRule.cpp` | Heat-pump min-temperature rule. |
+| `include/HighProductionYieldRule.h`, `src/HighProductionYieldRule.cpp` | PV-surplus heat-pump rule. |
+| `include/HotWaterBoostRule.h`, `src/HotWaterBoostRule.cpp` | One-shot 65 °C boost. |
+| `include/LegionellaRule.h`, `src/LegionlleaRule.cpp` | Anti-legionella cycle (note the `.cpp` filename typo: `LegionlleaRule.cpp`). |
+| `include/LowTemperatureBoostRule.h`, `src/LowTemperatureBoostRule.cpp` | Boiler low-temperature boost. |
+| `include/HeatPumpControlRule.h`, `src/HeatPumpControlRule.cpp` | Aggregates heat-pump relay requests. |
+| `include/BoilerControlRule.h`, `src/BoilerControlRule.cpp` | Aggregates boiler temperature requests, ramps output, safety timeouts. |
+| `include/BoilerController.h`, `src/BoilerController.cpp` | MCP41010 SPI digital pot + relay; °C→resistance→pot-step mapping. |
+| `include/ModbusDriver.h`, `src/ModbusDriver.cpp` | Modbus RTU slave, register map, UART task, command decode. |
+| `include/TemperatureSensor.h`, `src/TemperatureSensor.cpp` | NTC sampling task + Steinhart–Hart + alpha filter. |
+| `include/TemperatureDisplay.h`, `src/TemperatureDisplay.cpp` | 3-LED status display per probe. |
+| `include/Utils.h`, `src/Utils.cpp` | `utils::calculateProgress(current, target, start)`. |
+
+### Design patterns used
+
+- **Command pattern** — everything is a `Command { id, data }` pushed through a
+  queue; rules and hardware never call each other directly.
+- **Observer / callbacks** — `std::function` callbacks connect sensors →
+  `Application` and `BoilerController` → `Application`.
+- **Strategy** — each rule is an interchangeable `IRule` implementation.
+- **Aggregator** — `HeatPumpControlRule` and `BoilerControlRule` merge many
+  rule requests into one hardware action.
+- **RAII / rule-of-five** — classes are `final`, non-copyable, mostly non-movable,
+  use `std::unique_ptr`/`std::vector`, and are marked `noexcept` where possible.
+
+
+### Coding conventions
+
+- Headers use `#pragma once`; classes are marked `final`.
+- Copy and move constructors/assignment are explicitly `= delete` (or `default`
+  for `TemperatureDisplay`) to prevent accidental copies.
+- Constants live as `static constexpr` members (pin numbers, timeouts,
+  thresholds) — no magic numbers in logic.
+- Logging prefixes identify the source: `[APP]`, `[TEMP]`, `[MODBUS]`,
+  `[RULE_ENGINE]`, `[BOILER_CTRL]`, `[BOILER_CTRL_RULE]`, `[MIN_TEMP_RULE]`, etc.
+- Temperatures are carried internally as `float` (°C) and scaled by **×100** when
+  sent through the command queue as `int32_t`.
+
+### How to extend
+
+**Add a new rule**
+
+1. Create `include/MyRule.h` and `src/MyRule.cpp` implementing `IRule`.
+2. Give it an unused ID bit in `getId()` (bits 0–4 and 14–15 are taken; use e.g. `32`, `64`, …).
+3. In `onInit` call `dispatcher.registerTimer(*this, intervalMs, recurring)` if the
+   rule needs periodic work.
+4. Emit requests with `dispatcher.dispatchCommand({CMD_..., getId()})` and always
+   release them in `onStop`.
+5. Register it in `Application::Application()` via
+   `_ruleEngine.registerRule(std::unique_ptr<MyRule>(new MyRule()), /*active=*/false);`.
+6. Add any new command IDs to `RuleSetup.h` (keep them unique and grouped by range).
+
+**Add a new Modbus register**
+
+1. Add a `#define`/constant in `src/ModbusDriver.cpp` and register it in
+   `initializeTaskLoop()` (`addIreg`/`addHreg`).
+2. Update it through the mutex-protected helpers (`onNewTankTopTemperature`,
+   etc.) or add a new `onXxx` method.
+3. Document it in §5 of this README.
+
+### Known quirks / gotchas
+
+- The legionella implementation file is spelled `LegionlleaRule.cpp` (typo) while
+  the header is `LegionellaRule.h` — the build relies on this exact name.
+- `context.md` is an older set of notes; where it disagrees with this README or the
+  code (e.g. holding-register addresses), **the code and this README win**.
+- `BoilerControlRule` uses `CMD_BOILER_OFF` (value `90`) as its "idle / off"
+  sentinel temperature.
+- The Modbus command registers are cleared by the firmware immediately after a
+  command is consumed.
+- `Application::processLoop()` triggers an immediate sensor re-read
+  (`requireSensorUpdate()`) whenever the active-rules mask changes.
+- Rule IDs in use: `1` (MinTemperature), `2` (HighProductionYield), `4`
+  (HotWaterBoost), `8` (Legionella), `16` (LowTemperatureBoost), `1<<14`
+  (HeatPumpControl), `1<<15` (BoilerControl).
+
+

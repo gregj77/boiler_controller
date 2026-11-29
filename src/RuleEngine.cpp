@@ -3,7 +3,9 @@
 #include <projdefs.h>
 
 RuleEngine::RuleEngine() noexcept
-     : _heatingProgress(0)
+     : _activeRulesMask(0)
+     , _enabledRulesMask(0)
+     , _heatingProgress(0)
      , _heatPumpRequests(0) {
     _commandQueue = xQueueCreate(20, sizeof(Command));
 }
@@ -29,6 +31,9 @@ void RuleEngine::dispatchCommand(const Command& cmd) {
 }
 
 void RuleEngine::registerRule(std::unique_ptr<IRule> rule, bool active) {
+    if (active) {
+        _enabledRulesMask |= rule->getId();
+    }
     _rules.emplace_back(std::move(rule), active);
 }
 
@@ -108,6 +113,7 @@ void RuleEngine::onProcessCommand() {
                 uint16_t mask = static_cast<uint16_t>(cmd.data);
                 Log.infoln("[RULE_ENGINE] Updating rules active mask to %d", mask);
                 uint16_t activeRuleMask = 0;
+                uint16_t enabledRuleMask = 0;
                 for (auto& slot : _rules) {
                     bool shouldBeActivated = (slot.rule->getId() & mask) != 0;
 
@@ -128,8 +134,13 @@ void RuleEngine::onProcessCommand() {
                     if (slot.isActive) {
                         activeRuleMask |= slot.rule->getId();
                     }
+
+                    if (shouldBeActivated) {
+                        enabledRuleMask |= slot.rule->getId();
+                    }
                 }
                 _activeRulesMask = activeRuleMask;            
+                _enabledRulesMask = enabledRuleMask;
                 break;
             }
             case CMD_BOILER_PROGRESS: {
