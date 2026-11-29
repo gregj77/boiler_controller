@@ -14,6 +14,7 @@ class ModbusDriver final {
         static constexpr uint8_t DIR_PIN = 18;
         static constexpr uint8_t UART_PORT = UART_NUM_2;
         static constexpr uint16_t BAUD_RATE = 9600;
+        static constexpr size_t MAX_CONFIG_PARAMETERS = 32;
 
         ModbusSerial _serialPort;
         QueueHandle_t _serialQueue;
@@ -21,7 +22,13 @@ class ModbusDriver final {
         bool _isInitialized = false;
         RuleEngine& _ruleEngine;
         ParameterRegistry& _parameterRegistry;
-        
+
+        // Shadow copy of the last value this driver pushed into each config holding
+        // register.  It lets syncConfigRegisters() tell a genuine Modbus master write
+        // apart from an internal registry change (e.g. CMD_CLEAR_CONFIG reverting a
+        // parameter to its default) so a stale register value is never re-applied.
+        uint16_t _lastConfigHw[MAX_CONFIG_PARAMETERS] = {};
+
     public:
         explicit ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine, ParameterRegistry& parameterRegistry) noexcept;
         ModbusDriver() = delete;

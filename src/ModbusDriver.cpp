@@ -60,7 +60,9 @@ void ModbusDriver::initializeTaskLoop() {
     // Config holding registers (parameter registry block, address 200+)
     for (size_t i = 0; i < _parameterRegistry.getParameterCount(); ++i) {
         const uint16_t addr = _parameterRegistry.getParameterAddress(i);
-        _serialPort.addHreg(addr, _parameterRegistry.readRegister(addr));
+        const uint16_t initialValue = _parameterRegistry.readRegister(addr);
+        _serialPort.addHreg(addr, initialValue);
+        _lastConfigHw[i] = initialValue;
     }
 
     _serialPort.addHreg(DEVICE_ID_REGISTER, 0);
@@ -91,8 +93,14 @@ void ModbusDriver::onSerialDataReceived() {
                     _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
                     _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
 
+                    // Push any registry-side change (e.g. CMD_CLEAR_CONFIG reverting values
+                    // to their defaults) into the holding registers *before* answering the
+                    // incoming request, so a read never returns a stale register value.
+                    syncConfigRegisters();
+
                     _serialPort.task();
 
+                    // Validate / apply any holding register written by the Modbus master.
                     syncConfigRegisters();
 
                     uint16_t id = _serialPort.Hreg(CMD_TYPE_REG);
@@ -168,19 +176,31 @@ void ModbusDriver::onObservabilityData(uint16_t heatingProgress, uint16_t heatPu
 
 void ModbusDriver::syncConfigRegisters() {
     const size_t count = _parameterRegistry.getParameterCount();
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < count && i < MAX_CONFIG_PARAMETERS; ++i) {
         const uint16_t addr = _parameterRegistry.getParameterAddress(i);
         const uint16_t hwValue = _serialPort.Hreg(addr);
         const uint16_t swValue = _parameterRegistry.readRegister(addr);
 
-        if (hwValue == swValue) {
+        // A Modbus master write is detected by comparing the holding register against
+        // the value *we* last pushed there, not against the software value.  Comparing
+        // against the software value would mistake an internal change (for example
+        // CMD_CLEAR_CONFIG reverting parameters to their defaults) for a master write
+        // and silently re-apply the stale register contents, undoing the reset.
+        if (hwValue != _lastConfigHw[i]) {
+            if (_parameterRegistry.writeRegister(addr, hwValue)) {
+                _lastConfigHw[i] = hwValue;            // accepted -> remember new value
+            } else {
+                _serialPort.Hreg(addr, swValue);       // rejected -> restore authoritative value
+                _lastConfigHw[i] = swValue;
+            }
             continue;
         }
 
-        // A Modbus master wrote a new value: validate through the registry.
-        if (!_parameterRegistry.writeRegister(addr, hwValue)) {
-            // Rejected – restore the authoritative value in the hardware register.
+        // No master write: keep the holding register in step with the registry.  This
+        // covers CMD_CLEAR_CONFIG and any other internal registry change.
+        if (hwValue != swValue) {
             _serialPort.Hreg(addr, swValue);
+            _lastConfigHw[i] = swValue;
         }
     }
 }
