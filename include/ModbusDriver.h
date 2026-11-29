@@ -5,6 +5,8 @@
 #include "TemperatureDisplay.h"
 #include "RuleEngine.h"
 
+class ParameterRegistry;
+
 class ModbusDriver final {
     private:
         static constexpr uint8_t RX_PIN = 16;
@@ -18,9 +20,10 @@ class ModbusDriver final {
         SemaphoreHandle_t _dataLock;
         bool _isInitialized = false;
         RuleEngine& _ruleEngine;
+        ParameterRegistry& _parameterRegistry;
         
     public:
-        explicit ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine) noexcept;
+        explicit ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine, ParameterRegistry& parameterRegistry) noexcept;
         ModbusDriver() = delete;
         ModbusDriver(const ModbusDriver&) = delete;
         ModbusDriver(ModbusDriver&&) = delete;
@@ -36,6 +39,7 @@ class ModbusDriver final {
 
     private:
         void onSerialDataReceived();
+        void syncConfigRegisters();
         uint16_t packData(float temperatureReading, TempReading ledStatus) const;
         uint16_t packBoilerData(float outputTemp, bool relayOn) const; 
 };

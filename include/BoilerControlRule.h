@@ -4,6 +4,7 @@
 #include <vector>
 #include "RuleSetup.h"
 
+class ParameterRegistry;
 class BoilerController;
 class ICommandDispatcher;
 
@@ -11,10 +12,9 @@ class BoilerControlRule final : public IRule {
     private:
         static constexpr float IDLE_TEMP = static_cast<float>(CommandID::CMD_BOILER_OFF);
         static constexpr float RAMP_STEP = 0.2f;            // 0.2°C per second
-        static constexpr uint32_t SENSOR_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes - if no sensor update for 15 minutes, assume sensor failure and stop the rule to prevent damage
-        static constexpr uint32_t EFFICIENCY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes - if no heating progress for 30 minutes, assume boiler fault and stop the rule to prevent damage
 
         BoilerController& _boilerController;
+        const ParameterRegistry& _registry;
 
         struct BoilerTempRequest {
             uint16_t ruleId;
@@ -36,7 +36,7 @@ class BoilerControlRule final : public IRule {
         void stop(const char* reason);
 
     public:
-        explicit BoilerControlRule(BoilerController& boilerController) noexcept;
+        explicit BoilerControlRule(BoilerController& boilerController, const ParameterRegistry& registry) noexcept;
 
         BoilerControlRule(const BoilerControlRule&) = delete;
         BoilerControlRule(BoilerControlRule&&) = delete;

@@ -16,6 +16,7 @@ namespace CommandRange {
 
 enum CommandID : uint16_t {
     CMD_SET_RULES_MASK    = 1,
+    CMD_CLEAR_CONFIG      = 2,
     CMD_RELAY_CTRL_ON     = 10,
     CMD_RELAY_CTRL_OFF    = 11,
 

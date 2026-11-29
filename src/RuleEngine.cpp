@@ -1,12 +1,14 @@
 #include "RuleEngine.h"
+#include "ParameterRegistry.h"
 #include <ArduinoLog.h>
 #include <projdefs.h>
 
-RuleEngine::RuleEngine() noexcept
+RuleEngine::RuleEngine(ParameterRegistry& parameterRegistry) noexcept
      : _activeRulesMask(0)
      , _enabledRulesMask(0)
      , _heatingProgress(0)
-     , _heatPumpRequests(0) {
+     , _heatPumpRequests(0)
+     , _parameterRegistry(parameterRegistry) {
     _commandQueue = xQueueCreate(20, sizeof(Command));
 }
 
@@ -141,6 +143,12 @@ void RuleEngine::onProcessCommand() {
                 }
                 _activeRulesMask = activeRuleMask;            
                 _enabledRulesMask = enabledRuleMask;
+                break;
+            }
+            case CMD_CLEAR_CONFIG: {
+                uint16_t mask = static_cast<uint16_t>(cmd.data);
+                Log.infoln("[RULE_ENGINE] Received clear-config command, rule mask 0x%04X", mask);
+                _parameterRegistry.clearOverrides(mask);
                 break;
             }
             case CMD_BOILER_PROGRESS: {

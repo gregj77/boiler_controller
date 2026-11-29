@@ -2,16 +2,11 @@
 
 #include <IRule.h>
 
+class ParameterRegistry;
 
 class HighProductionYieldRule final : public IRule {
     private:
-
-        static constexpr float MAX_TEMP = 58.0f;
-        static constexpr int32_t PV_PRODUCTION_THRESHOLD = -700; // -700W (energy production)
-        static constexpr int32_t IMPORT_LIMIT_THRESHOLD = 1000;  // 1000W (energy consumption)
-        static constexpr uint32_t MIN_RUN_TIME_MS = 30 * 60 * 1000; // 30 minutes
-        static constexpr uint32_t PRODUCTION_CONFIRMATION_TIME_MS = 5 * 60 * 1000; // 5 minutes
-        static constexpr uint32_t WATCHDOG_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
+        const ParameterRegistry& _registry;
 
         float _lastTemp = 0.0f;
         int32_t _currentBalance = 0;
@@ -28,7 +23,7 @@ class HighProductionYieldRule final : public IRule {
         void deactivate(ICommandDispatcher& dispatcher, bool dueToTemp, bool dueToImport);
 
     public:
-        explicit HighProductionYieldRule() noexcept;
+        explicit HighProductionYieldRule(const ParameterRegistry& registry) noexcept;
 
         HighProductionYieldRule(const HighProductionYieldRule&) = delete;
         HighProductionYieldRule(HighProductionYieldRule&&) = delete;

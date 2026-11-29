@@ -1,10 +1,12 @@
 #include <Arduino.h>
 #include <ArduinoLog.h>
 #include "RuleEngine.h"
+#include "ParameterRegistry.h"
 #include "HighProductionYieldRule.h"
 
 
-HighProductionYieldRule::HighProductionYieldRule() noexcept {
+HighProductionYieldRule::HighProductionYieldRule(const ParameterRegistry& registry) noexcept
+: _registry(registry) {
 }
 
 void HighProductionYieldRule::onInit(ICommandDispatcher& dispatcher) {
@@ -46,15 +48,18 @@ void HighProductionYieldRule::processCommand(const Command& cmd, ICommandDispatc
 
 void HighProductionYieldRule::checkActivationConditions(ICommandDispatcher& dispatcher) {
     uint32_t now = millis();
+    const HighProdParams cfg = _registry.getConfig<HighProdParams>(getId());
+    const uint32_t minRunTimeMs   = static_cast<uint32_t>(cfg.minRunTime) * 60UL * 1000UL;
+    const uint32_t confirmationMs = static_cast<uint32_t>(cfg.confirmTime) * 60UL * 1000UL;
 
         if (!_isRequested) {
-            if (_currentBalance <= PV_PRODUCTION_THRESHOLD) {
+            if (_currentBalance <= cfg.pvThreshold) {
                 if (_productionStartTime == 0) {
                     _productionStartTime = now;
                     Log.verboseln("[HIGH_PROD_RULE] Detected potential high production (balance: %d W), starting confirmation timer", _currentBalance);
                 }
                 
-                if ((now - _productionStartTime >= PRODUCTION_CONFIRMATION_TIME_MS) && (_lastTemp <= MAX_TEMP)) {
+                if ((now - _productionStartTime >= confirmationMs) && (_lastTemp <= cfg.maxTemp)) {
                     activate(dispatcher);
                 }
             } else {
@@ -63,9 +68,9 @@ void HighProductionYieldRule::checkActivationConditions(ICommandDispatcher& disp
             }
         } 
         else {
-            bool tempReached = (_lastTemp >= MAX_TEMP);
-            bool importTooHigh = (_currentBalance >= IMPORT_LIMIT_THRESHOLD);
-            bool minTimePassed = (now - _activationTimestamp >= MIN_RUN_TIME_MS);
+            bool tempReached = (_lastTemp >= cfg.maxTemp);
+            bool importTooHigh = (_currentBalance >= static_cast<int32_t>(cfg.importLimit));
+            bool minTimePassed = (now - _activationTimestamp >= minRunTimeMs);
 
             if (minTimePassed && (tempReached || importTooHigh)) {
                 deactivate(dispatcher, tempReached, importTooHigh);
@@ -75,11 +80,14 @@ void HighProductionYieldRule::checkActivationConditions(ICommandDispatcher& disp
 
 void HighProductionYieldRule::onTimer(ICommandDispatcher& dispatcher) {
     uint32_t now = millis();
+    const HighProdParams cfg = _registry.getConfig<HighProdParams>(getId());
+    const uint32_t watchdogMs  = static_cast<uint32_t>(cfg.watchdogTime) * 60UL * 1000UL;
+    const uint32_t minRunTimeMs = static_cast<uint32_t>(cfg.minRunTime) * 60UL * 1000UL;
 
     // Sprawdzamy, czy nie minęło zbyt dużo czasu od ostatniej paczki danych
     if (_isRequested) {
-        bool communicationLost = (now - _lastBalanceUpdate > WATCHDOG_TIMEOUT_MS);
-        bool minTimePassed = (now - _activationTimestamp >= MIN_RUN_TIME_MS);
+        bool communicationLost = (now - _lastBalanceUpdate > watchdogMs);
+        bool minTimePassed = (now - _activationTimestamp >= minRunTimeMs);
 
         if (communicationLost) {
             if (minTimePassed) {

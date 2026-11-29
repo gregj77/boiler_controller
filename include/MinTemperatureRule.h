@@ -2,17 +2,17 @@
 
 #include <IRule.h>
 
+class ParameterRegistry;
 
 class MinTemperatureRule final : public IRule {
     private:
-        constexpr static float MIN_TEMP_THRESHOLD = 35.0f;
-        constexpr static float EXPECTED_TEMP = 45.0f;
+        const ParameterRegistry& _registry;
 
         bool _isActive;
         float _currentTemperature;
 
     public:
-        explicit MinTemperatureRule() noexcept;
+        explicit MinTemperatureRule(const ParameterRegistry& registry) noexcept;
 
         MinTemperatureRule(const MinTemperatureRule&) = delete;
         MinTemperatureRule(MinTemperatureRule&&) = delete;

@@ -5,17 +5,17 @@
 
 #include <IRule.h>
 
+class ParameterRegistry;
 
 class LowTemperatureBoostRule final : public IRule {
     private:
-        constexpr static float MIN_TEMP_THRESHOLD = 30.0f;
-        constexpr static float EXPECTED_TEMP = 36.0f;
+        const ParameterRegistry& _registry;
 
         bool _isActive;
         float _currentTemperature;
 
     public:
-        explicit LowTemperatureBoostRule() noexcept;
+        explicit LowTemperatureBoostRule(const ParameterRegistry& registry) noexcept;
 
         LowTemperatureBoostRule(const LowTemperatureBoostRule&) = delete;
         LowTemperatureBoostRule(LowTemperatureBoostRule&&) = delete;

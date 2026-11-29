@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoLog.h>
 #include "ModbusDriver.h"
+#include "ParameterRegistry.h"
 
 #define TOP_TANK_TEMP_REGISTER 0
 #define BOTTOM_TANK_TEMP_REGISTER 1
@@ -9,16 +10,19 @@
 #define BOILER_PROGRESS_REGISTER 4
 #define HEAT_PUMP_REQUESTS_REGISTER 5
 #define ENABLED_RULES_MASK_REGISTER 6
+#define CONFIG_OVERRIDE_MASK_REGISTER 7
+#define CONFIG_WRITE_STATUS_REGISTER 8
 #define DEVICE_ID_REGISTER 21
 
 #define CMD_TYPE_REG 1000
 #define CMD_HIGH_REG 1001
 #define CMD_LOW_REG  1002
 
-ModbusDriver::ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine) noexcept
+ModbusDriver::ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine, ParameterRegistry& parameterRegistry) noexcept
 : _serialPort(Serial2, slaveId)
 , _dataLock(xSemaphoreCreateMutex())
-, _ruleEngine(ruleEngine) {}
+, _ruleEngine(ruleEngine)
+, _parameterRegistry(parameterRegistry) {}
 
 void ModbusDriver::initializeTaskLoop() {
     if (_isInitialized) {
@@ -50,7 +54,15 @@ void ModbusDriver::initializeTaskLoop() {
     _serialPort.addIreg(BOILER_PROGRESS_REGISTER);
     _serialPort.addIreg(HEAT_PUMP_REQUESTS_REGISTER);
     _serialPort.addIreg(ENABLED_RULES_MASK_REGISTER);
-    
+    _serialPort.addIreg(CONFIG_OVERRIDE_MASK_REGISTER);
+    _serialPort.addIreg(CONFIG_WRITE_STATUS_REGISTER);
+
+    // Config holding registers (parameter registry block, address 200+)
+    for (size_t i = 0; i < _parameterRegistry.getParameterCount(); ++i) {
+        const uint16_t addr = _parameterRegistry.getParameterAddress(i);
+        _serialPort.addHreg(addr, _parameterRegistry.readRegister(addr));
+    }
+
     _serialPort.addHreg(DEVICE_ID_REGISTER, 0);
     _serialPort.addHreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
 
@@ -73,11 +85,15 @@ void ModbusDriver::onSerialDataReceived() {
                 if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {                      
                     _serialPort.Ireg(ACTIVE_RULES_MASK_REGISTER, _ruleEngine.getActiveRulesMask());
                     _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
+                    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER, _parameterRegistry.getOverrideMask());
+                    _serialPort.Ireg(CONFIG_WRITE_STATUS_REGISTER, _parameterRegistry.getLastWriteStatus());
                     // fix device id to always contain slave id
                     _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
                     _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
 
                     _serialPort.task();
+
+                    syncConfigRegisters();
 
                     uint16_t id = _serialPort.Hreg(CMD_TYPE_REG);
                     if (id != 0) {
@@ -148,4 +164,23 @@ uint16_t ModbusDriver::packBoilerData(float outputTemp, bool relayOn) const {
 void ModbusDriver::onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests) {
     _serialPort.Ireg(BOILER_PROGRESS_REGISTER, heatingProgress);
     _serialPort.Ireg(HEAT_PUMP_REQUESTS_REGISTER, heatPumpRequests);
+}
+
+void ModbusDriver::syncConfigRegisters() {
+    const size_t count = _parameterRegistry.getParameterCount();
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t addr = _parameterRegistry.getParameterAddress(i);
+        const uint16_t hwValue = _serialPort.Hreg(addr);
+        const uint16_t swValue = _parameterRegistry.readRegister(addr);
+
+        if (hwValue == swValue) {
+            continue;
+        }
+
+        // A Modbus master wrote a new value: validate through the registry.
+        if (!_parameterRegistry.writeRegister(addr, hwValue)) {
+            // Rejected – restore the authoritative value in the hardware register.
+            _serialPort.Hreg(addr, swValue);
+        }
+    }
 }

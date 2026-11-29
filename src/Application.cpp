@@ -14,9 +14,10 @@
 #define SLAVE_ID 77
 
 Application::Application() noexcept: 
-        _commDriver(SLAVE_ID, _ruleEngine),
-        _topDisplay(TemperatureDisplay::createTopTemperatureDisplay()),
-        _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay()),
+        _ruleEngine(_parameterRegistry),
+        _commDriver(SLAVE_ID, _ruleEngine, _parameterRegistry),
+        _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
+        _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
         _boilerController([this](float temperature, bool relay) { 
             handleBoilerStatusChange(temperature, relay);  
         }),
@@ -29,13 +30,13 @@ Application::Application() noexcept:
             })
         }) {
 
-    _ruleEngine.registerRule(std::unique_ptr<MinTemperatureRule>(new MinTemperatureRule()), true);            
-    _ruleEngine.registerRule(std::unique_ptr<HighProductionYieldRule>(new HighProductionYieldRule()), true);
+    _ruleEngine.registerRule(std::unique_ptr<MinTemperatureRule>(new MinTemperatureRule(_parameterRegistry)), true);            
+    _ruleEngine.registerRule(std::unique_ptr<HighProductionYieldRule>(new HighProductionYieldRule(_parameterRegistry)), true);
     _ruleEngine.registerRule(std::unique_ptr<HotWaterBoostRule>(new HotWaterBoostRule()), false);
     _ruleEngine.registerRule(std::unique_ptr<LegionellaRule>(new LegionellaRule()), false);
-    _ruleEngine.registerRule(std::unique_ptr<LowTemperatureBoostRule>(new LowTemperatureBoostRule()), true);
+    _ruleEngine.registerRule(std::unique_ptr<LowTemperatureBoostRule>(new LowTemperatureBoostRule(_parameterRegistry)), true);
     _ruleEngine.registerRule(std::unique_ptr<HeatPumpControlRule>(new HeatPumpControlRule(_boilerController)), true);
-    _ruleEngine.registerRule(std::unique_ptr<BoilerControlRule>(new BoilerControlRule(_boilerController)), true);
+    _ruleEngine.registerRule(std::unique_ptr<BoilerControlRule>(new BoilerControlRule(_boilerController, _parameterRegistry)), true);
 
 
     Log.noticeln("[APP] Application instance created");
@@ -43,6 +44,7 @@ Application::Application() noexcept:
 
 void Application::setup() {
         Log.noticeln("[APP] Starting sensor setup....");
+        _parameterRegistry.begin();
         _commDriver.initializeTaskLoop();
         _sensors.setup();
         _ruleEngine.init();

@@ -10,16 +10,18 @@ enum TempReading {
     Error = 5
 };
 
+class ParameterRegistry;
+
 class TemperatureDisplay final {
     private:
         const uint8_t _coldTempLedPin;
         const uint8_t _midTempLedPin;
         const uint8_t _highTempLedPin;
 
-        const float _lowToMedTempLimit;
-        const float _medToHighTempLimit;
+        const ParameterRegistry& _registry;
+        const bool _isTopTank;
         const char* _name;
-        explicit TemperatureDisplay(const char* name, uint8_t coldTempLedPin, uint8_t midTempLedPin, uint8_t highTempLedPin, float lowToMedTempLimit = 25, float medToHighTempLimit = 35) noexcept;
+        explicit TemperatureDisplay(const char* name, bool isTopTank, uint8_t coldTempLedPin, uint8_t midTempLedPin, uint8_t highTempLedPin, const ParameterRegistry& registry) noexcept;
 
         struct DisplayData : public Printable {
             float temperature; 
@@ -29,8 +31,8 @@ class TemperatureDisplay final {
         };
 
     public:
-        static TemperatureDisplay createTopTemperatureDisplay() noexcept;
-        static TemperatureDisplay createBottomTemperatureDisplay() noexcept;
+        static TemperatureDisplay createTopTemperatureDisplay(ParameterRegistry& registry) noexcept;
+        static TemperatureDisplay createBottomTemperatureDisplay(ParameterRegistry& registry) noexcept;
 
         TempReading onNewTemperatureReading(float temperature);
 

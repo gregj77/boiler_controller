@@ -4,11 +4,13 @@
 #include "BoilerController.h"
 #include "TemperatureDisplay.h"
 #include "TemperatureSensor.h"
+#include "ParameterRegistry.h"
 #include <Arduino.h>
 #include <memory>
 
 class Application final {
 private:
+    ParameterRegistry _parameterRegistry;
     RuleEngine _ruleEngine;
     ModbusDriver _commDriver;
 

@@ -113,6 +113,7 @@ LED thresholds (`TemperatureDisplay.cpp`):
 | `RuleEngine` | `RuleEngine.h/.cpp` | Command dispatcher + scheduler. Holds a FreeRTOS command queue, the list of `RuleSlot`s, per-rule timers, and the aggregate state (active-rule mask, heating progress, heat-pump request count). |
 | `IRule` / `ICommandDispatcher` | `IRule.h`, `ICommandDispatcher.h` | Interfaces for rules and for the object that dispatches commands / timers. |
 | `RuleSetup.h` | `RuleSetup.h` | `Command` struct, `CommandID` enum, and command-ID ranges. The shared vocabulary between rules. |
+| `ParameterRegistry` | `ParameterRegistry.h/.cpp` | Stores compiled default config + NVS-persisted overrides, grouped by rule. Thread-safe (internal mutex); returns typed config snapshots (`getConfig<T>()`) to rules and backs the Modbus config holding registers. |
 | `BoilerController` | `BoilerController.h/.cpp` | Sets the boiler output temperature on the MCP41010 (maps °C → NTC resistance → 0–255 pot steps) and toggles the heat-pump relay. Fires a status callback. |
 | `ModbusDriver` | `ModbusDriver.h/.cpp` | RS485/Modbus RTU slave. Owns a FreeRTOS task reading UART events, keeps the input/holding registers up to date, decodes incoming commands, and dispatches them to the `RuleEngine`. A mutex (`_dataLock`) guards register access. |
 | Rules | `*Rule.h/.cpp` in `src/` and `include/` | Individual heating strategies (see §4). |
@@ -194,6 +195,8 @@ The device is a **Modbus RTU slave**, address **77**, on RS485 (UART2, 9600 8N1)
 | 4 | `BOILER_PROGRESS_REGISTER` | Heating progress 0–100, or `0xFFFF` on safety stop |
 | 5 | `HEAT_PUMP_REQUESTS_REGISTER` | Number of active heat-pump requests |
 | 6 | `ENABLED_RULES_MASK_REGISTER` | Rules the **user has enabled** (intent; survives self-termination) |
+| 7 | `CONFIG_OVERRIDE_MASK_REGISTER` | Bitmask: bit N = 1 if the rule at bitpos N has ≥1 overridden parameter |
+| 8 | `CONFIG_WRITE_STATUS_REGISTER` | Last config write result: `0x0000` = accepted, `0xFFFF` = rejected |
 
 **`status` field** (LED/readout state): `3 = High`, `2 = Medium`, `1 = Low`, `5 = Error`.
 
@@ -204,7 +207,7 @@ status = value / 10000
 temp   = (value % 10000) / 10.0    // °C
 ```
 
-Example: value `3456` → status `3` (High), temperature `45.6 °C`.
+Example: value `30456` (`0x76F8`) → status `3` (High), temperature `45.6 °C`.
 
 ### Enabled vs Active rules mask
 
@@ -229,6 +232,53 @@ Active  mask (reg 3):  ... 0 ...   (bit 8 cleared — it is no longer running)
 
 Bits not covered by any registered rule are filtered out of both masks, so an unknown bit
 sent in `CMD_SET_RULES_MASK` will not appear in the enabled mask.
+
+### Configuration registers (function code 03 read / 06 write)
+
+Runtime-tunable parameters live in a dedicated holding-register block managed by the
+`ParameterRegistry` class. Addresses follow a fixed formula so they map cleanly onto rule IDs:
+
+```
+address = 200 + (bitpos * 8) + offset        bitpos = log2(ruleId)
+```
+
+Each parameter is a single 16-bit register (8-bit values use the low byte; the high byte is 0).
+The **compiled default is the minimum allowed value** — writes below it are rejected.
+
+| Register | Group (bitpos) | Parameter | Unit | Default | Range |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 200 | MinTemp (0) | Trigger temp | °C | 35 | 35…99 |
+| 201 | MinTemp (0) | Target temp | °C | 45 | 45…99 |
+| 208 | HighProd (1) | Max tank temp | °C | 58 | 58…99 |
+| 209 | HighProd (1) | Min run time | min | 30 | 30…255 |
+| 210 | HighProd (1) | Confirmation time | min | 5 | 5…255 |
+| 211 | HighProd (1) | Watchdog timeout | min | 3 | 3…255 |
+| 212 | HighProd (1) | PV threshold | W | −700 | −10000…10000 |
+| 213 | HighProd (1) | Import limit | W | 1000 | 0…10000 |
+| 232 | LowTempBoost (4) | Trigger temp | °C | 30 | 20…99 |
+| 233 | LowTempBoost (4) | Target temp | °C | 36 | 20…99 |
+| 240 | System/Display (5) | Top cold→medium | °C | 35 | 35…99 |
+| 241 | System/Display (5) | Top medium→high | °C | 55 | 55…99 |
+| 242 | System/Display (5) | Bottom cold→medium | °C | 25 | 25…99 |
+| 243 | System/Display (5) | Bottom medium→high | °C | 35 | 35…99 |
+| 320 | BoilerControl (15) | Sensor timeout | min | 15 | 15…255 |
+| 321 | BoilerControl (15) | Efficiency timeout | min | 30 | 30…255 |
+
+#### Validation (ACK / NACK)
+
+* **Range:** each value must be within its `[default, max]` range.
+* **Cross-parameter:** for the paired temperature values the lower must be **strictly less** than
+  the upper — MinTemp (`201 > 200`), LowTempBoost (`233 > 232`), Display top (`241 > 240`),
+  Display bottom (`243 > 242`).
+* A rejected write leaves the register at its previous value and sets input register **8** to `0xFFFF`.
+* An accepted write sets input register **8** to `0x0000`.
+
+#### Persistence
+
+Accepted overrides are written to NVS flash (namespace `boiler_cfg`, one key per register) and
+reloaded at boot, so they survive power cycles. `CONFIG_OVERRIDE_MASK` (input register 7) tells
+you which rule groups currently hold an override. Send `CMD_CLEAR_CONFIG` to reset selected
+groups back to their compiled defaults.
 
 ### Holding registers (function code 03/06/16)
 
@@ -256,6 +306,7 @@ sent in `CMD_SET_RULES_MASK` will not appear in the enabled mask.
 | ID | Name | Meaning |
 | :--- | :--- | :--- |
 | 1 | `CMD_SET_RULES_MASK` | Set the active-rules bitmask (data = mask) |
+| 2 | `CMD_CLEAR_CONFIG` | Reset config overrides for the rules in the bitmask (data = rule bitmask; bit=1 → reset that rule to defaults) |
 | 10 | `CMD_RELAY_CTRL_ON` | Request heat-pump on (data = requesting rule ID) |
 | 11 | `CMD_RELAY_CTRL_OFF` | Request heat-pump off (data = requesting rule ID) |
 | 25 | `CMD_BOILER_25_DEGREES` | Request boiler 25 °C (data = requesting rule ID) |
@@ -275,6 +326,157 @@ sent in `CMD_SET_RULES_MASK` will not appear in the enabled mask.
 
 To feed the PV/energy logic from an external meter, send `CMD_NOTIFY_ENERGY_BALANCE`
 (ID `102`) with the signed 32-bit balance in watts via the command registers.
+
+### Protocol examples (Modbus RTU request / reply)
+
+All examples use **slave ID 77 (`0x4D`)**, RTU framing, 9600 8N1. `CRCl CRCh` stands for the
+two CRC bytes the master computes over the frame. Registers are raw 16-bit words (big-endian
+on the wire).
+
+| Operation | Function code | Used for |
+| :--- | :--- | :--- |
+| Read Input Registers | `04` | live state: temperatures, masks, status |
+| Read Holding Registers | `03` | current config values, device id |
+| Write Single Register | `06` | one config parameter |
+| Write Multiple Registers | `16` (`0x10`) | the command block (1000–1002) or several config values |
+
+#### Reading state
+
+**Read everything in one call** — input registers 0–8 (9 registers):
+
+```
+Req:  4D 04 00 00 00 09 CRCl CRCh
+Resp: 4D 04 12 <18 data bytes> CRCl CRCh
+```
+
+| Reg | Example bytes | Meaning |
+| :--- | :--- | :--- |
+| 0 | `76 F8` | Top temp: `0x76F8` = 30456 → status 3 (High), 45.6 °C |
+| 1 | `27 F1` | Bottom temp: `0x27F1` = 10225 → status 1 (Low), 22.5 °C |
+| 2 | `29 36` | Boiler: `0x2936` = 10550 → relay ON, output 55.0 °C |
+| 3 | `C0 13` | Active rules mask |
+| 4 | `00 2D` | Heating progress (45 %) |
+| 5 | `00 01` | Heat-pump request count |
+| 6 | `C0 13` | Enabled rules mask |
+| 7 | `00 00` | Config override mask |
+| 8 | `00 00` | Last write status (`0x0000` = OK) |
+
+**Read the enabled rules mask** (input register 6):
+
+```
+Req:  4D 04 00 06 00 01 CRCl CRCh
+Resp: 4D 04 02 C0 13 CRCl CRCh      → 0xC013 (boot default)
+```
+
+**Read the top temperature** (input register 0):
+
+```
+Req:  4D 04 00 00 00 01 CRCl CRCh
+Resp: 4D 04 02 76 F8 CRCl CRCh      → 0x76F8 = 30456 → 45.6 °C, LED status High
+```
+
+**Read a config group** (holding registers, FC 03). Read MinTemp (200–201):
+
+```
+Req:  4D 03 00 C8 00 02 CRCl CRCh
+Resp: 4D 03 04 00 23 00 2D CRCl CRCh   → reg 200 = 35 (trigger), reg 201 = 45 (target)
+```
+
+Read HighProd (208–213, 6 registers):
+
+```
+Req:  4D 03 00 D0 00 06 CRCl CRCh
+Resp: 4D 03 0C <12 data bytes> CRCl CRCh
+```
+
+> The config registers are **not contiguous** — read each group separately:
+> MinTemp `200` (2), HighProd `208` (6), LowTempBoost `232` (2), Display `240` (4),
+> BoilerControl `320` (2). Addresses outside a group are not registered and must not be
+> included in a read range (the slave returns an exception for unregistered addresses).
+
+#### Writing a config parameter (single register, FC 06)
+
+**Set MinTemp target to 55 °C** (holding register 201 = `0xC9`):
+
+```
+Req:  4D 06 00 C9 00 37 CRCl CRCh      (0x0037 = 55)
+Resp: 4D 06 00 C9 00 37 CRCl CRCh      (echo)
+```
+
+**Set HighProd PV threshold to −750 W** (holding register 212 = `0xD4`, signed int16):
+
+```
+Req:  4D 06 00 D4 FD 12 CRCl CRCh      (0xFD12 = −750)
+Resp: 4D 06 00 D4 FD 12 CRCl CRCh
+```
+
+**Verify** — read the write-status register (input register 8):
+
+```
+Req:  4D 04 00 08 00 01 CRCl CRCh
+Resp: 4D 04 02 00 00 CRCl CRCh         → 0x0000 = accepted; 0xFFFF = rejected
+```
+
+Then read the value back (holding register 212):
+
+```
+Req:  4D 03 00 D4 00 01 CRCl CRCh
+Resp: 4D 03 02 FD 12 CRCl CRCh         → −750
+```
+
+> **The FC 06 response only echoes the value** — it does *not* signal acceptance. The firmware
+> validates *after* replying and reverts the register if the value is rejected, so always
+> confirm with input register 8 (and/or a read-back).
+
+#### Configuration workflow
+
+A robust master applies config in a deterministic order:
+
+| Step | Action | Frame (schematic) | Result register |
+| :--- | :--- | :--- | :--- |
+| 1 | Read override mask | `4D 04 00 07 00 01 …` | input reg 7 |
+| 2 | Read current values | `4D 03 <addr> <count> …` | holding regs |
+| 3 | If any override bits are set, reset those groups | cmd block: type = 2 | input reg 7 clears |
+| 4 | Write the new values | `4D 06 <addr> <value> …` | holding regs |
+| 5 | Verify | `4D 04 00 08 00 01 …` + read-back | input reg 8 = 0 |
+
+**Step 3 in detail** — send `CMD_CLEAR_CONFIG` (ID 2) for the groups you are about to write.
+Write registers 1000–1002 with FC 16 (byte count 6):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 02 00 00 00 02 CRCl CRCh
+                 ^1000 ^qty=3 ^bc=6 type=2  hi=0   lo=0x0002 (HighProd only)
+```
+
+Use `lo = 0xFFFF` to clear **all** overrides. The mask bits match the rule IDs
+(bit 0 = MinTemp, bit 1 = HighProd, bit 4 = LowTempBoost, bit 5 = Display, bit 15 = BoilerControl).
+
+#### Issuing commands
+
+All commands use the same three-register block — write 1000, 1001, 1002 in one FC 16 frame.
+
+**Enable Legionella while keeping the current rules** (`CMD_SET_RULES_MASK`, ID 1).
+Mask `0xC01B` = MinTemp + HighProd + Legionella + LowTempBoost + HeatPumpControl + BoilerControl:
+
+```
+Req:  4D 10 03 E8 00 03 06 00 01 00 00 C0 1B CRCl CRCh
+```
+
+**Factory-reset all config overrides** (`CMD_CLEAR_CONFIG`, ID 2):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 02 00 00 FF FF CRCl CRCh
+```
+
+**Feed external PV balance = −700 W** (`CMD_NOTIFY_ENERGY_BALANCE`, ID 102 = `0x66`;
+data = `0xFFFFFD44` → high `0xFFFF`, low `0xFD44`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 66 FF FF FD 44 CRCl CRCh
+```
+
+> After the slave processes a command it clears registers 1000–1002 back to `0`, so a
+> command is consumed exactly once.
 
 ---
 
@@ -360,6 +562,7 @@ codebase and to make safe changes.
 | `include/IRule.h` | Abstract rule interface: `getId`, `onInit`, `onStop`, `processCommand`, `onTimer`, `getName`. |
 | `include/ICommandDispatcher.h` | Interface the engine implements: `dispatchCommand`, `registerTimer`, `disableRule`. |
 | `include/RuleSetup.h` | `Command` struct + `CommandID` enum + `CommandRange` namespaces. **Single source of truth for command IDs.** |
+| `include/ParameterRegistry.h`, `src/ParameterRegistry.cpp` | Config store: compiled defaults + NVS overrides, grouped by rule; thread-safe typed accessors; backs the Modbus config registers (200+) and override mask. |
 | `include/RuleEngine.h`, `src/RuleEngine.cpp` | Command queue, rule slots, timers, mask management, aggregate state. |
 | `include/MinTemperatureRule.h`, `src/MinTemperatureRule.cpp` | Heat-pump min-temperature rule. |
 | `include/HighProductionYieldRule.h`, `src/HighProductionYieldRule.cpp` | PV-surplus heat-pump rule. |
@@ -420,6 +623,15 @@ codebase and to make safe changes.
 2. Update it through the mutex-protected helpers (`onNewTankTopTemperature`,
    etc.) or add a new `onXxx` method.
 3. Document it in §5 of this README.
+
+**Add a new configurable parameter**
+
+1. Add a `ParameterDescriptor` entry to the table in `src/ParameterRegistry.cpp`
+   (`address = 200 + bitpos*8 + offset`, plus default/min/max/name).
+2. Extend the matching struct in `ParameterRegistry.h` and its `getConfig<T>()`
+   specialisation (in `ParameterRegistry.cpp`), then read it in the consumer.
+3. If the value belongs to a lower/upper pair, add it to `validatePairs()`.
+4. Document it in the config-register table in §5.
 
 ### Known quirks / gotchas
 

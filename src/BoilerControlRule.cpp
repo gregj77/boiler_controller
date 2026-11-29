@@ -3,12 +3,14 @@
 #include <algorithm>
 #include "BoilerControlRule.h"
 #include "BoilerController.h"
+#include "ParameterRegistry.h"
 #include "ICommandDispatcher.h"
 #include "RuleSetup.h"
 #include "Utils.h"
 
-BoilerControlRule::BoilerControlRule(BoilerController& boilerController) noexcept
-: _boilerController(boilerController) { 
+BoilerControlRule::BoilerControlRule(BoilerController& boilerController, const ParameterRegistry& registry) noexcept
+: _boilerController(boilerController)
+, _registry(registry) { 
     _activeRequests.reserve(8);
 }
 
@@ -64,6 +66,9 @@ void BoilerControlRule::processCommand(const Command& cmd, ICommandDispatcher& d
 
 void BoilerControlRule::onTimer(ICommandDispatcher& dispatcher) {
     uint32_t now = millis();
+    const BoilerControlParams cfg = _registry.getConfig<BoilerControlParams>(getId());
+    const uint32_t sensorTimeoutMs     = static_cast<uint32_t>(cfg.sensorTimeout) * 60UL * 1000UL;
+    const uint32_t efficiencyTimeoutMs = static_cast<uint32_t>(cfg.efficiencyTimeout) * 60UL * 1000UL;
 
     if (std::abs(_currentOutputTemperature - _targetTemperature) > 0.05f) {
         if (_currentOutputTemperature < _targetTemperature) {
@@ -79,12 +84,12 @@ void BoilerControlRule::onTimer(ICommandDispatcher& dispatcher) {
 
     if (_targetTemperature < IDLE_TEMP) { 
         // no sensor data
-        if (now - _lastSensorUpdate > SENSOR_TIMEOUT_MS) {
+        if (now - _lastSensorUpdate > sensorTimeoutMs) {
             stop("Sensor communication timeout!");
             progress = -1;
         } 
          // no heating progress
-        if (now - _heatingStartTime > EFFICIENCY_TIMEOUT_MS) {
+        if (now - _heatingStartTime > efficiencyTimeoutMs) {
             if (_lastMeasuredTemp - _tempAtStartOfHeating < 1.5f) {
                 stop("Boiler efficiency fault - temperature not rising!");
                 progress = -2;

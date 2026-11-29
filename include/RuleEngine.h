@@ -9,8 +9,7 @@
 #include "ICommandDispatcher.h"
 #include "RuleSetup.h"
 
-
-
+class ParameterRegistry;
 
 class RuleEngine final : public ICommandDispatcher {
 private:
@@ -43,11 +42,13 @@ private:
     uint16_t _heatingProgress;
     uint16_t _heatPumpRequests;
 
+    ParameterRegistry& _parameterRegistry;
+
     void onCheckTimers();
     void onProcessCommand();
 
 public:
-    explicit RuleEngine() noexcept;
+    explicit RuleEngine(ParameterRegistry& parameterRegistry) noexcept;
 
     void init();
 
