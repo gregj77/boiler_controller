@@ -303,29 +303,35 @@ groups back to their compiled defaults.
 
 ### Command ID reference (`RuleSetup.h`)
 
-| ID | Name | Meaning |
-| :--- | :--- | :--- |
-| 1 | `CMD_SET_RULES_MASK` | Set the active-rules bitmask (data = mask) |
-| 2 | `CMD_CLEAR_CONFIG` | Reset config overrides for the rules in the bitmask (data = rule bitmask; bit=1 → reset that rule to defaults) |
-| 10 | `CMD_RELAY_CTRL_ON` | Request heat-pump on (data = requesting rule ID) |
-| 11 | `CMD_RELAY_CTRL_OFF` | Request heat-pump off (data = requesting rule ID) |
-| 25 | `CMD_BOILER_25_DEGREES` | Request boiler 25 °C (data = requesting rule ID) |
-| 35 | `CMD_BOILER_35_DEGREES` | Request boiler 35 °C |
-| 45 | `CMD_BOILER_45_DEGREES` | Request boiler 45 °C |
-| 55 | `CMD_BOILER_55_DEGREES` | Request boiler 55 °C |
-| 65 | `CMD_BOILER_65_DEGREES` | Request boiler 65 °C |
-| 75 | `CMD_BOILER_75_DEGREES` | Request boiler 75 °C |
-| 90 | `CMD_BOILER_OFF` | Cancel the caller's boiler temperature request |
-| 100 | `CMD_NOTIFY_TEMP_TOP` | (internal) new top temperature, data = temp × 100 |
-| 101 | `CMD_NOTIFY_TEMP_BOTTOM` | (internal) new bottom temperature, data = temp × 100 |
-| 102 | `CMD_NOTIFY_ENERGY_BALANCE` | (internal/external) grid power balance in W (negative = export) |
-| 201 | `CMD_TOP_SENSOR_ERROR` | (internal) top sensor failure |
-| 202 | `CMD_BOTTOM_SENSOR_ERROR` | (internal) bottom sensor failure |
-| 300 | `CMD_BOILER_PROGRESS` | (internal) heating progress report |
-| 301 | `CMD_HEAT_PUMP_REQUESTS` | (internal) heat-pump request count report |
+| ID | Name | Meaning | Send from a master? |
+| :--- | :--- | :--- | :--- |
+| 1 | `CMD_SET_RULES_MASK` | Set the active-rules bitmask (data = mask) | **yes** — enable/disable rules (Recipe 3) |
+| 2 | `CMD_CLEAR_CONFIG` | Reset config overrides for the rules in the bitmask (data = rule bitmask; bit=1 → reset that rule to defaults) | **yes** |
+| 10 | `CMD_RELAY_CTRL_ON` | Request heat-pump on (data = requesting rule ID) | **yes** — Recipe 4 |
+| 11 | `CMD_RELAY_CTRL_OFF` | Request heat-pump off (data = requesting rule ID) | **yes** — Recipe 4 |
+| 25 | `CMD_BOILER_25_DEGREES` | Request boiler 25 °C (data = requesting rule ID) | **yes** — Recipe 2 |
+| 35 | `CMD_BOILER_35_DEGREES` | Request boiler 35 °C | **yes** — Recipe 2 |
+| 45 | `CMD_BOILER_45_DEGREES` | Request boiler 45 °C | **yes** — Recipe 2 |
+| 55 | `CMD_BOILER_55_DEGREES` | Request boiler 55 °C | **yes** — Recipe 2 |
+| 65 | `CMD_BOILER_65_DEGREES` | Request boiler 65 °C | **yes** — Recipe 2 |
+| 75 | `CMD_BOILER_75_DEGREES` | Request boiler 75 °C | **yes** — Recipe 2 |
+| 90 | `CMD_BOILER_OFF` | Cancel the caller's boiler temperature request | **yes** — Recipe 2 |
+| 100 | `CMD_NOTIFY_TEMP_TOP` | (internal) new top temperature, data = temp × 100 | **no** — spoofs sensor data |
+| 101 | `CMD_NOTIFY_TEMP_BOTTOM` | (internal) new bottom temperature, data = temp × 100 | **no** — spoofs sensor data |
+| 102 | `CMD_NOTIFY_ENERGY_BALANCE` | grid power balance in W (negative = export) | **yes** — Recipe 1 |
+| 201 | `CMD_TOP_SENSOR_ERROR` | (internal) top sensor failure | **emergency only** — see note |
+| 202 | `CMD_BOTTOM_SENSOR_ERROR` | (internal) bottom sensor failure | **emergency only** — see note |
+| 300 | `CMD_BOILER_PROGRESS` | (internal) heating progress report | **no** — overwrites input reg 4 |
+| 301 | `CMD_HEAT_PUMP_REQUESTS` | (internal) heat-pump request count report | **no** — overwrites input reg 5 |
 
 To feed the PV/energy logic from an external meter, send `CMD_NOTIFY_ENERGY_BALANCE`
 (ID `102`) with the signed 32-bit balance in watts via the command registers.
+
+> **Only send the commands marked “yes” from a Modbus master.** The internal notifications
+> (100, 101, 300, 301) inject fake sensor values into the rules or overwrite the firmware's own
+> observability registers (4/5), and the sensor-error commands (201, 202) act as an **emergency
+> stop**: `BoilerControlRule` and `HeatPumpControlRule` disable themselves, the boiler is driven
+> to idle and the heat pump is switched off. Use 201/202 deliberately, as a remote trip.
 
 ### Protocol examples (Modbus RTU request / reply)
 
@@ -453,14 +459,15 @@ Use `lo = 0xFFFF` to clear **all** overrides. The mask bits match the rule IDs
 
 #### Issuing commands
 
-All commands use the same three-register block — write 1000, 1001, 1002 in one FC 16 frame.
+All commands use the same three-register block — write the command **ID** to register 1000, the
+**high** word of the 32-bit data to 1001 and the **low** word to 1002, all in a single FC 16
+frame (start `1000`, quantity `3`, byte count `6`).
 
-**Enable Legionella while keeping the current rules** (`CMD_SET_RULES_MASK`, ID 1).
-Mask `0xC01B` = MinTemp + HighProd + Legionella + LowTempBoost + HeatPumpControl + BoilerControl:
+> After the slave processes a command it clears registers 1000–1002 back to `0`, so a
+> command is consumed exactly once. Reading register 1000 back and seeing `0x0000` confirms
+> the command was picked up.
 
-```
-Req:  4D 10 03 E8 00 03 06 00 01 00 00 C0 1B CRCl CRCh
-```
+The three most common external commands are covered in **Command recipes** below.
 
 **Factory-reset all config overrides** (`CMD_CLEAR_CONFIG`, ID 2):
 
@@ -468,15 +475,211 @@ Req:  4D 10 03 E8 00 03 06 00 01 00 00 C0 1B CRCl CRCh
 Req:  4D 10 03 E8 00 03 06 00 02 00 00 FF FF CRCl CRCh
 ```
 
-**Feed external PV balance = −700 W** (`CMD_NOTIFY_ENERGY_BALANCE`, ID 102 = `0x66`;
-data = `0xFFFFFD44` → high `0xFFFF`, low `0xFD44`):
+#### Command recipes
+
+Every recipe below uses the same three-register block (FC 16, start `1000`, quantity `3`), so
+only the three data words differ. The response to *every* command is the standard FC 16 echo:
+
+```
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+i.e. `[slave] [0x10] [start=1000] [qty=3] [CRC]` — Modbus returns no command-specific result,
+so confirm the effect by reading the relevant input register (given in each recipe).
+
+##### Recipe 1 — Notify the power balance (`CMD_NOTIFY_ENERGY_BALANCE`, ID 102)
+
+Feed the current grid power balance to `HighProductionYieldRule`. The data is a **signed
+32-bit** integer in watts, and **the sign matters**:
+
+| Sign | Meaning | Effect on `HighProductionYieldRule` |
+| :--- | :--- | :--- |
+| **negative** (≤ `pvThreshold`, default −700 W) | **exporting** (PV surplus) | may start the heat pump |
+| **positive** (≥ `importLimit`, default 1000 W) | **importing** from the grid | stops / blocks the heat pump |
+
+A negative value is transmitted in **two's complement**: split the 32-bit number into a high
+word and a low word (both big-endian on the wire).
+
+**Exporting 700 W** → `−700` = `0xFFFFFD44` → high `0xFFFF`, low `0xFD44`
+(`CMD_NOTIFY_ENERGY_BALANCE` = 102 = `0x66`):
 
 ```
 Req:  4D 10 03 E8 00 03 06 00 66 FF FF FD 44 CRCl CRCh
+                       ^id=102  ^hi=0xFFFF  ^lo=0xFD44   (0xFFFFFD44 = −700 W)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
 ```
 
-> After the slave processes a command it clears registers 1000–1002 back to `0`, so a
-> command is consumed exactly once.
+**Importing 1500 W** → `+1500` = `0x000005DC` → high `0x0000`, low `0x05DC`:
+
+```
+Req:  4D 10 03 E8 00 03 06 00 66 00 00 05 DC CRCl CRCh
+                       ^id=102  ^hi=0x0000  ^lo=0x05DC   (0x000005DC = +1500 W)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+> Keep sending this at least every `watchdogTimeout` minutes (default 3). If the balance data
+> stops arriving while the rule is running, the watchdog stops the heat pump. Thresholds are
+> configurable: `pvThreshold` (holding reg 212), `importLimit` (213), `watchdogTimeout` (211).
+
+**Verify:** there is no dedicated balance register. Read the active-rules mask (input reg 3);
+bit `1` (`0x0002`) means `HighProductionYield` is running, i.e. the negative balance was accepted:
+
+```
+Req:  4D 04 00 03 00 01 CRCl CRCh
+Resp: 4D 04 02 C0 13 CRCl CRCh      → 0xC013: bit 1 (0x0002) set = HighProductionYield active
+```
+
+##### Recipe 2 — Request a boiler temperature (`CMD_BOILER_*`)
+
+The boiler's output temperature is **not continuous** — you can request only one of a fixed
+set of setpoints. The temperature is encoded in the **command ID itself** (the ID *is* the
+temperature) and the 32-bit **data** word carries a **requester ID** (an arbitrary key that
+says *who* is asking). `BoilerControlRule` aggregates every request and drives the boiler to
+the **highest** temperature asked for.
+
+| Command ID | `CMD_` name | Effect |
+| :--- | :--- | :--- |
+| 25 | `CMD_BOILER_25_DEGREES` | request 25 °C |
+| 35 | `CMD_BOILER_35_DEGREES` | request 35 °C |
+| 45 | `CMD_BOILER_45_DEGREES` | request 45 °C |
+| 55 | `CMD_BOILER_55_DEGREES` | request 55 °C |
+| 65 | `CMD_BOILER_65_DEGREES` | request 65 °C |
+| 75 | `CMD_BOILER_75_DEGREES` | request 75 °C |
+| **90** | **`CMD_BOILER_OFF`** | **cancel the request with the same requester ID (boiler off)** |
+
+There is no 30 / 40 / 50 / 60 / 70 °C — pick the nearest available setpoint. The value `90`
+is the **off sentinel**: it does *not* mean "90 °C", it removes the request keyed by the same
+requester ID (the internal rules also use `90` as their idle temperature).
+
+The **requester ID** (data word) must be unique per concurrent requester. Built-in rules use
+their own rule IDs (`1`, `2`, `4`, `8`, `16`, `1<<14`, `1<<15`); an external master should use
+a value outside that set — the examples below use `100` (`0x64`).
+
+**Request 55 °C** with requester ID `100` (`CMD_BOILER_55_DEGREES` = 55 = `0x37`, data = `100`
+= `0x00000064` → high `0x0000`, low `0x0064`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 37 00 00 00 64 CRCl CRCh
+                       ^id=55   ^hi=0x0000  ^lo=0x0064   (requester = 100)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+**Cancel that request** (boiler off) with the **same** requester ID `100`
+(`CMD_BOILER_OFF` = 90 = `0x5A`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 5A 00 00 00 64 CRCl CRCh
+                       ^id=90   ^hi=0x0000  ^lo=0x0064   (requester = 100)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+> If another requester is also asking for a temperature, the boiler keeps running at the
+> highest request; cancelling only your own ID does not switch the boiler fully off.
+
+**Verify:** read the boiler register (input reg 2) — packed `(relayOn × 10000) + (outputTemp × 10)`.
+The output ramps toward the target at 0.2 °C/s:
+
+```
+Req:  4D 04 00 02 00 01 CRCl CRCh
+Resp: 4D 04 02 29 36 CRCl CRCh      → 0x2936 = 10550 → relay ON, output 55.0 °C
+```
+
+##### Recipe 3 — Activate the Legionella rule (`CMD_SET_RULES_MASK`, ID 1)
+
+`LegionellaRule` is registered **off by default**. Enable it by setting its bit in the rules
+mask with `CMD_SET_RULES_MASK`. The Legionella rule ID is `8` (mask value `0x0008`, bit 3).
+
+The mask is a bitmask of **all** rules you want enabled, so first read the current enabled mask
+(input reg 6) and **OR** in the Legionella bit:
+
+```
+Req:  4D 04 00 06 00 01 CRCl CRCh
+Resp: 4D 04 02 C0 13 CRCl CRCh      → current enabled mask = 0xC013 (boot default)
+```
+
+Boot default `0xC013` = MinTemp (`1`) + HighProd (`2`) + LowTempBoost (`16`) + HeatPumpControl
+(`1<<14`) + BoilerControl (`1<<15`). OR-in Legionella (`8`):
+
+```
+0xC013 | 0x0008 = 0xC01B
+```
+
+Write the new mask as `CMD_SET_RULES_MASK` (ID 1 = `0x0001`, data = `0x0000C01B` → high
+`0x0000`, low `0xC01B`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 01 00 00 C0 1B CRCl CRCh
+                       ^id=1    ^hi=0x0000  ^lo=0xC01B   (rules mask)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+The engine calls `onInit` on the newly enabled rule, which immediately requests the boiler at
+75 °C for the anti-legionella warm-up.
+
+**Verify** — while the cycle runs, both masks carry the Legionella bit (read input reg 3 and 6):
+
+```
+Req:  4D 04 00 03 00 02 CRCl CRCh
+Resp: 4D 04 04 C0 1B C0 1B CRCl CRCh     → active 0xC01B, enabled 0xC01B: bit 3 (0x0008) set
+```
+
+> When the cycle completes, `LegionellaRule` disables **itself**: the **active** mask (reg 3)
+> drops bit `0x0008` while the **enabled** mask (reg 6) keeps it, because the user still asked
+> for it (see "Enabled vs Active rules mask").
+
+**Deactivate** — send the mask again **without** the Legionella bit (`0xC013`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 01 00 00 C0 13 CRCl CRCh
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+> **Other optional rules use the same mechanism.** `HotWaterBoostRule` (rule ID `4`, mask value
+> `0x0004`) is a one-shot boost: enable it and it requests 65 °C, then disables itself once the
+> top probe reaches 65 °C. `MinTemperatureRule` (`1`), `HighProductionYieldRule` (`2`) and
+> `LowTemperatureBoostRule` (`16`) are on by default; keep both aggregators (`1<<14` for the heat
+> pump, `1<<15` for the boiler) set or hardware control stops working.
+
+##### Recipe 4 — Directly control the heat pump (`CMD_RELAY_CTRL_ON` / `CMD_RELAY_CTRL_OFF`)
+
+Besides letting the rules decide, a master can request the heat-pump relay directly, exactly
+like a rule would. `HeatPumpControlRule` aggregates requests the same way `BoilerControlRule`
+does: each request is keyed by a **requester ID** (the data word) and the relay runs while at
+least one request is active. Use a requester ID outside the built-in rule IDs (`1`, `2`, `4`,
+`8`, `16`, `1<<14`, `1<<15`) — the examples use `100` (`0x64`).
+
+| Command ID | `CMD_` name | Effect |
+| :--- | :--- | :--- |
+| 10 | `CMD_RELAY_CTRL_ON` | add a heat-pump request for the given requester ID |
+| 11 | `CMD_RELAY_CTRL_OFF` | remove the heat-pump request for the given requester ID |
+
+**Turn the heat pump on** with requester ID `100` (`CMD_RELAY_CTRL_ON` = 10 = `0x0A`,
+data = `100` = `0x00000064` → high `0x0000`, low `0x0064`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 0A 00 00 00 64 CRCl CRCh
+                       ^id=10   ^hi=0x0000  ^lo=0x0064   (requester = 100)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+**Turn it off again** with the **same** requester ID (`CMD_RELAY_CTRL_OFF` = 11 = `0x0B`):
+
+```
+Req:  4D 10 03 E8 00 03 06 00 0B 00 00 00 64 CRCl CRCh
+                       ^id=11   ^hi=0x0000  ^lo=0x0064   (requester = 100)
+Resp: 4D 10 03 E8 00 03 CRCl CRCh
+```
+
+> `HeatPumpControlRule` must be enabled (bit `1<<14` in the rules mask) for these commands to
+> take effect — it is on by default. As with the boiler, cancelling only your own requester ID
+> does not stop the relay if another requester (e.g. `MinTemperatureRule`) still asks for it.
+
+**Verify:** read input reg 5 (`HEAT_PUMP_REQUESTS_REGISTER`) — the number of active requests:
+
+```
+Req:  4D 04 00 05 00 01 CRCl CRCh
+Resp: 4D 04 02 00 01 CRCl CRCh      → 1 active heat-pump request
+```
 
 ---
 
