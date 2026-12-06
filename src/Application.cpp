@@ -22,17 +22,17 @@ Application::Application() noexcept:
             handleBoilerStatusChange(temperature, relay);  
         }),
         _sensors({
-            TemperatureSensor::createTopTankSensor([this](float temp) { 
+            TemperatureSensor::createTopTankSensor(_parameterRegistry, [this](float temp) { 
                 handleTopTemp(temp); 
             }), 
-            TemperatureSensor::createBottomTankSensor([this](float temp) { 
+            TemperatureSensor::createBottomTankSensor(_parameterRegistry, [this](float temp) { 
                 handleBottomTemp(temp); 
             })
         }) {
 
     _ruleEngine.registerRule(std::unique_ptr<MinTemperatureRule>(new MinTemperatureRule(_parameterRegistry)), true);            
     _ruleEngine.registerRule(std::unique_ptr<HighProductionYieldRule>(new HighProductionYieldRule(_parameterRegistry)), true);
-    _ruleEngine.registerRule(std::unique_ptr<HotWaterBoostRule>(new HotWaterBoostRule()), false);
+    _ruleEngine.registerRule(std::unique_ptr<HotWaterBoostRule>(new HotWaterBoostRule(_parameterRegistry)), false);
     _ruleEngine.registerRule(std::unique_ptr<LegionellaRule>(new LegionellaRule()), false);
     _ruleEngine.registerRule(std::unique_ptr<LowTemperatureBoostRule>(new LowTemperatureBoostRule(_parameterRegistry)), true);
     _ruleEngine.registerRule(std::unique_ptr<HeatPumpControlRule>(new HeatPumpControlRule(_boilerController)), true);
@@ -45,6 +45,7 @@ Application::Application() noexcept:
 void Application::setup() {
         Log.noticeln("[APP] Starting sensor setup....");
         _parameterRegistry.begin();
+        applyConfiguredLogLevel();
         _commDriver.initializeTaskLoop();
         _sensors.setup();
         _ruleEngine.init();
@@ -86,11 +87,24 @@ void Application::handleBottomTemp(float measuredTemperature) {
     }
 }
 
+void Application::applyConfiguredLogLevel() {
+    // The ArduinoLog level lives in the system config block (register 334), so the console
+    // verbosity is a runtime setting rather than a compiled-in constant.
+    const SystemParams cfg = _parameterRegistry.getConfig<SystemParams>(ParameterBit::SYSTEM_RULE_ID);
+    const int level = static_cast<int>(cfg.logLevel);
+
+    if (Log.getLevel() != level) {
+        // Announce *before* switching, so the message is visible at the old level too.
+        Log.noticeln("[APP] Log level changed to %d (register 334)", level);
+        Log.setLevel(level);
+    }
+}
+
 void Application::processLoop() {
     
-    uint16_t currentMask = _ruleEngine.getActiveRulesMask();
+    uint16_t currentMask = _ruleEngine.getRunningRulesMask();
     _ruleEngine.processCommands();
-    uint16_t updatedMask = _ruleEngine.getActiveRulesMask();
+    uint16_t updatedMask = _ruleEngine.getRunningRulesMask();
 
     if (currentMask != updatedMask) {
         Log.noticeln("[APP] Active rules mask changed");
@@ -98,4 +112,13 @@ void Application::processLoop() {
     }
 
     _commDriver.onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
+    _commDriver.onBoilerTemperatures(_ruleEngine.getBoilerSetpoint(), _ruleEngine.getBoilerOutputTemp());
+
+    // The log level is a config parameter (register 334): re-read it once a second so a
+    // write from the master takes effect without a reboot.
+    const uint32_t now = millis();
+    if (now - _lastLogLevelCheck >= 1000) {
+        _lastLogLevelCheck = now;
+        applyConfiguredLogLevel();
+    }
 }

@@ -5,13 +5,18 @@
 
 #define TOP_TANK_TEMP_REGISTER 0
 #define BOTTOM_TANK_TEMP_REGISTER 1
-#define BOILER_CONTROL_REGISTER 2 
-#define ACTIVE_RULES_MASK_REGISTER 3
-#define BOILER_PROGRESS_REGISTER 4
-#define HEAT_PUMP_REQUESTS_REGISTER 5
-#define ENABLED_RULES_MASK_REGISTER 6
-#define CONFIG_OVERRIDE_MASK_REGISTER 7
-#define CONFIG_WRITE_STATUS_REGISTER 8
+#define BOILER_RELAY_REGISTER 2
+#define BOILER_TEMPS_REGISTER 3
+#define RUNNING_RULES_MASK_REGISTER 4
+#define BOILER_PROGRESS_REGISTER 5
+#define HEAT_PUMP_REQUESTS_REGISTER 6
+#define ENABLED_RULES_MASK_REGISTER 7
+#define CONFIG_OVERRIDE_MASK_REGISTER 8
+#define CONFIG_WRITE_STATUS_REGISTER 9
+#define RULE_STATE_BASE_REGISTER 10
+#define RULE_COUNT 16
+#define HOST_CMD_REJECT_REGISTER 26
+#define SYSTEM_OVERRIDE_MASK_REGISTER 27
 #define DEVICE_ID_REGISTER 21
 
 #define CMD_TYPE_REG 1000
@@ -49,13 +54,25 @@ void ModbusDriver::initializeTaskLoop() {
 
     _serialPort.addIreg(TOP_TANK_TEMP_REGISTER); 
     _serialPort.addIreg(BOTTOM_TANK_TEMP_REGISTER);
-    _serialPort.addIreg(BOILER_CONTROL_REGISTER); 
-    _serialPort.addIreg(ACTIVE_RULES_MASK_REGISTER); 
+    _serialPort.addIreg(BOILER_RELAY_REGISTER); 
+    _serialPort.addIreg(BOILER_TEMPS_REGISTER); 
+    _serialPort.addIreg(RUNNING_RULES_MASK_REGISTER); 
     _serialPort.addIreg(BOILER_PROGRESS_REGISTER);
     _serialPort.addIreg(HEAT_PUMP_REQUESTS_REGISTER);
     _serialPort.addIreg(ENABLED_RULES_MASK_REGISTER);
     _serialPort.addIreg(CONFIG_OVERRIDE_MASK_REGISTER);
     _serialPort.addIreg(CONFIG_WRITE_STATUS_REGISTER);
+
+    // Per-rule lifecycle state: one input register per rule bit (10 + bitpos).
+    for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
+        _serialPort.addIreg(RULE_STATE_BASE_REGISTER + bit, 0);
+    }
+
+    // Last host command rejected by the audience check (0 = none).
+    _serialPort.addIreg(HOST_CMD_REJECT_REGISTER, 0);
+
+    // Config-override mask, upper half (system / pseudo-rule groups, bits 16..31).
+    _serialPort.addIreg(SYSTEM_OVERRIDE_MASK_REGISTER, 0);
 
     // Config holding registers (parameter registry block, address 200+)
     for (size_t i = 0; i < _parameterRegistry.getParameterCount(); ++i) {
@@ -85,9 +102,17 @@ void ModbusDriver::onSerialDataReceived() {
         if (xQueueReceive(_serialQueue, static_cast<void*>(&event), portMAX_DELAY)) {
             if (event.type == UART_DATA) {
                 if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {                      
-                    _serialPort.Ireg(ACTIVE_RULES_MASK_REGISTER, _ruleEngine.getActiveRulesMask());
+                    _serialPort.Ireg(RUNNING_RULES_MASK_REGISTER, _ruleEngine.getRunningRulesMask());
                     _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
-                    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER, _parameterRegistry.getOverrideMask());
+                    for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
+                        _serialPort.Ireg(RULE_STATE_BASE_REGISTER + bit,
+                                         static_cast<uint16_t>(_ruleEngine.getRuleState(bit)));
+                    }
+                    _serialPort.Ireg(HOST_CMD_REJECT_REGISTER, _ruleEngine.getLastRejectedHostCommand());
+                    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER,
+                                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask()));
+                    _serialPort.Ireg(SYSTEM_OVERRIDE_MASK_REGISTER,
+                                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask() >> 16));
                     _serialPort.Ireg(CONFIG_WRITE_STATUS_REGISTER, _parameterRegistry.getLastWriteStatus());
                     // fix device id to always contain slave id
                     _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
@@ -116,7 +141,7 @@ void ModbusDriver::onSerialDataReceived() {
                         _serialPort.Hreg(CMD_LOW_REG, 0);
                         _serialPort.Hreg(CMD_HIGH_REG, 0);
 
-                        _ruleEngine.dispatchCommand(cmd);
+                        _ruleEngine.dispatchHostCommand(cmd);
                     }
 
                     xSemaphoreGive(_dataLock);
@@ -147,11 +172,20 @@ void ModbusDriver::onNewTankBottomTemperature(float temperatureReading, TempRead
 }
 
 void ModbusDriver::onBoilerStatusChanged(float outputTemp, bool relayOn) {
-    uint16_t data = packBoilerData(outputTemp, relayOn);
+    Log.verboseln("[MODBUS] Boiler status: relay %s, output %F °C", relayOn ? "ON" : "OFF", outputTemp);
     if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        _serialPort.Ireg(BOILER_CONTROL_REGISTER, data);
+        _serialPort.Ireg(BOILER_RELAY_REGISTER, relayOn ? 1 : 0);
         xSemaphoreGive(_dataLock);
     }
+}
+
+void ModbusDriver::onBoilerTemperatures(uint16_t setpointCelsius, uint16_t outputCelsius) {
+    // reg3 packs two whole °C values in one 16-bit register: high byte = setpoint,
+    // low byte = temperature fed to the (gas) boiler. Clamp to the byte range.
+    const uint8_t setpoint = (setpointCelsius > 100) ? 100 : static_cast<uint8_t>(setpointCelsius);
+    const uint8_t output   = (outputCelsius   > 100) ? 100 : static_cast<uint8_t>(outputCelsius);
+    const uint16_t data = static_cast<uint16_t>((static_cast<uint16_t>(setpoint) << 8) | output);
+    _serialPort.Ireg(BOILER_TEMPS_REGISTER, data);
 }
 
 uint16_t ModbusDriver::packData(float temperatureReading, TempReading ledStatus) const {
@@ -159,13 +193,6 @@ uint16_t ModbusDriver::packData(float temperatureReading, TempReading ledStatus)
     uint16_t rawLed = static_cast<uint16_t>(ledStatus) * 10000;
 
     return rawTemp + rawLed;
-}
-
-uint16_t ModbusDriver::packBoilerData(float outputTemp, bool relayOn) const {
-    uint16_t rawTemp = static_cast<uint16_t>(outputTemp * 10) & 0x03FF; 
-    uint16_t rawRelay = relayOn ? 10000 : 0;  
-
-    return rawTemp + rawRelay;
 }
 
 void ModbusDriver::onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests) {

@@ -52,7 +52,7 @@ TempReading TemperatureDisplay::onNewTemperatureReading(float temperature) {
         : TempReading::Medium;
 
     DisplayData data(temperature, result);
-    Log.notice("[DISPLAY] %s: %p\n", _name, data);
+    Log.verbose("[DISPLAY] %s: %p\n", _name, data);
 
     return result;
 }

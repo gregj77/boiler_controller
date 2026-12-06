@@ -20,6 +20,10 @@ private:
     
     TemperatureSensor::Sensors _sensors;
 
+    uint32_t _lastLogLevelCheck = 0;
+
+    void applyConfiguredLogLevel();
+
 public:
     explicit Application() noexcept;
 

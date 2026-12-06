@@ -23,7 +23,7 @@ void LowTemperatureBoostRule::processCommand(const Command& cmd, ICommandDispatc
         else {
             if (_currentTemperature <= cfg.triggerTemp) {
                 _isActive = true;
-                dispatcher.dispatchCommand({CMD_BOILER_35_DEGREES, getId()}); 
+                dispatcher.dispatchCommand({cfg.targetTemp, getId()}); 
                 Log.infoln("[LOW_TEMP_BOOST_RULE] Temperature dropped below threshold (%F °C), activating rule", _currentTemperature);
             }
         }

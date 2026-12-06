@@ -1,6 +1,7 @@
 #pragma once
 
-struct Command;
+#include "RuleSetup.h"
+
 class IRule;
 
 class ICommandDispatcher {
@@ -11,5 +12,5 @@ class ICommandDispatcher {
 
         virtual void registerTimer(IRule& sender, uint32_t intervalMillis, bool recurring) = 0;
 
-        virtual void disableRule(IRule& rule) = 0;
+        virtual void stopRule(IRule& rule, StopReason reason) = 0;
 };

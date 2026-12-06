@@ -52,7 +52,7 @@ void LegionellaRule::onTimer(ICommandDispatcher& dispatcher) {
     if (_isRuleRunning && (millis() - _sessionStartTime >= LEGIONELLA_DURATION_MS)) {
         _isRuleRunning = false;
         dispatcher.dispatchCommand({CMD_BOILER_OFF, getId()});
-        dispatcher.disableRule(*this);
+        dispatcher.stopRule(*this, StopReason::Completed);
         Log.noticeln("[LEGIONELLA_RULE] Legionella cycle complete, turning off boiler");
     }
 }

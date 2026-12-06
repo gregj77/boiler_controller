@@ -13,6 +13,10 @@ class HighProductionYieldRule final : public IRule {
         bool _isRequested = false;
         uint32_t _activationTimestamp = 0;
         uint32_t _productionStartTime = 0;
+        // Tracks "confirmation timer running" independently of the timestamp value: millis() can
+        // legitimately return 0 (first millisecond after a reset, and once per 49.7 days at the
+        // wrap-around), so `_productionStartTime == 0` is not a safe sentinel.
+        bool _productionArmed = false;
 
         uint32_t _lastBalanceUpdate = 0;
         bool _isCommunicationOk = false;
