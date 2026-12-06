@@ -168,7 +168,7 @@ LED thresholds (`TemperatureDisplay.cpp`):
 - A rule stops itself through `dispatcher.stopRule(*this, StopReason::Completed | StopReason::Tripped)`.
   The engine records *why*, and the rule stays **enabled** — only the rules mask disables it for good.
 - Three independent facts are tracked per rule: **enabled** (policy, input register 7),
-  **running** (state, register 4) and a per-rule **`RuleState`** at `10 + rule bit` — see *Rule state
+  **running** (state, register 6) and a per-rule **`RuleState`** at `8 + rule bit` — see *Rule state
   query* in [communication_interface.md](communication_interface.md).
 
 ### Rule inventory
@@ -244,7 +244,7 @@ Disabling either of them is a **permanent hardware kill-switch** for that device
 *communication_interface.md* §3.5) — worth knowing before you drop those bits by accident.
 
 The policy mask is reported as the **enabled-rules mask** (input register 7); the **running-rules
-mask** (input register 4) tracks what is executing right now. When a rule stops, only register 4
+mask** (input register 6) tracks what is executing right now. When a rule stops, only register 6
 changes — register 7 keeps reflecting your intent.
 
 **The policy is persisted.** Every change to the enabled set (via `CMD_SET_RULES_MASK` or
@@ -522,7 +522,7 @@ the formatting and the UART traffic.
   states, and a missing key simply means "nothing was cancelled before the update".
 - Every stop (cancel / `Completed` / `Tripped`) makes `BoilerControlRule` publish the idle snapshot
   (setpoint `90`, given temperature `90`, progress `0`, or `0xFFFF` for a safety stop), so input
-  registers 3 and 5 can never keep values from a cycle that is already over. Its boiler safety
+  registers 3 and 4 can never keep values from a cycle that is already over. Its boiler safety
   timeouts (registers `248`/`249`) call `dispatcher.stopRule(..., Tripped)`, so the fault is visible
   in the rule state instead of only in the log.
 - **Boot / re-trigger transient (fixed):** `BoilerControlRule` now emulates `top-probe − heat offset`
@@ -537,11 +537,11 @@ the formatting and the UART traffic.
   flips the Modbus status to `Error` nor latches the aggregators as `Tripped` any more — while the
   fault persists an error is still reported (once per 5 samples) and the status register stays at
   `Error`. Field check: unplug the probe for <5 s → nothing happens; keep it unplugged >5 s →
-  `[TEMP] SENSOR RANGE EXCEEDED` + `Tripped` in register 16.
+  `[TEMP] SENSOR RANGE EXCEEDED` + `Tripped` in register 14.
 - Rule IDs in use (all `1 << bit`, bits 0…6): `1` (MinTemperature), `2`
   (HighProductionYield), `4` (HotWaterBoost), `8` (Legionella), `16`
   (LowTemperatureBoost), `32` (HeatPumpControl), `64` (BoilerControl).
-- The config-override mask is 32-bit: input register 8 carries the rule half (bits 0…15) and
+- The config-override mask is 32-bit: input register 24 carries the rule half (bits 0…15) and
   input register 27 the system half (bits 16…31).
 
 

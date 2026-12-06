@@ -30,13 +30,17 @@ this file is what a **PLC / SCADA programmer** needs.
 | Address range | Access | Kind | Purpose |
 | :--- | :--- | :--- | :--- |
 | `0…27` | FC 04 (read only) | input | live state: temperatures, masks, per-rule state, write status |
+| `0…3` | FC 04 (read only) | input | temperatures, heat-pump relay, boiler setpoint / given temperature |
+| `4…5` | FC 04 (read only) | input | heating progress, heat-pump request count |
+| `6…23` | FC 04 (read only) | input | **rule API**: running mask, enabled mask and 16 per-rule states — one request |
+| `24…27` | FC 04 (read only) | input | config-override mask halves, config write status, last rejected command |
 | `21`, `22` | FC 03 / 06 | holding | device identification |
 | `200…334` | FC 03 / 06 / 16 | holding | configuration parameters (sparse: read each group separately) |
 | `1000…1002` | FC 16 (write) | holding | command block |
 
 Every value is a single 16-bit register. Only two values are wider and therefore split across
 registers: the **32-bit command data** (`1001` high word + `1002` low word) and the **32-bit
-config-override mask** (`8` low half + `27` high half).
+config-override mask** (`24` low half + `27` high half).
 
 All input registers are refreshed by the firmware **before** it replies, so one read frame returns
 a coherent snapshot. Two reads taken at different times may of course differ (a rule may complete
@@ -54,15 +58,20 @@ in between).
 | 1 | `BOTTOM_TANK_TEMP_REGISTER` | Bottom probe: packed the same way |
 | 2 | `BOILER_RELAY_REGISTER` | Heat-pump relay: `0` = off, `1` = on |
 | 3 | `BOILER_TEMPS_REGISTER` | Boiler temperatures: **high byte** = requested setpoint °C, **low byte** = temperature fed to the boiler °C |
-| 4 | `RUNNING_RULES_MASK_REGISTER` | Rules executing **right now** (see §2) |
-| 5 | `BOILER_PROGRESS_REGISTER` | Heating progress `0…100`, or `0xFFFF` after a safety stop |
-| 6 | `HEAT_PUMP_REQUESTS_REGISTER` | Number of rules currently requesting the heat pump |
+| 4 | `BOILER_PROGRESS_REGISTER` | Heating progress `0…100`, or `0xFFFF` after a safety stop |
+| 5 | `HEAT_PUMP_REQUESTS_REGISTER` | Number of rules currently requesting the heat pump |
+| 6 | `RUNNING_RULES_MASK_REGISTER` | Rules executing **right now** (see §2) |
 | 7 | `ENABLED_RULES_MASK_REGISTER` | Rules the master allows to act (policy, persisted) |
-| 8 | `CONFIG_OVERRIDE_MASK_REGISTER` | Config-override mask, **low half** (rule groups, bits 0…15) |
-| 9 | `CONFIG_WRITE_STATUS_REGISTER` | Last config write: `0x0000` = accepted, `0xFFFF` = rejected |
-| 10…25 | `RULE_STATE_BASE_REGISTER + bit` | Per-rule `RuleState` for rule bits 0…15 (see §2) |
+| 8…23 | `RULE_STATE_BASE_REGISTER + bit` | Per-rule `RuleState` for rule bits 0…15, i.e. `8 + bit` (see §2) |
+| 24 | `CONFIG_OVERRIDE_MASK_REGISTER` | Config-override mask, **low half** (rule groups, bits 0…15) |
+| 25 | `CONFIG_WRITE_STATUS_REGISTER` | Last config write: `0x0000` = accepted, `0xFFFF` = rejected |
 | 26 | `HOST_CMD_REJECT_REGISTER` | ID of the last command a master sent that was rejected (`0` = none) |
 | 27 | `SYSTEM_OVERRIDE_MASK_REGISTER` | Config-override mask, **high half** (system groups, bits 16…31) |
+
+> **The rule API is registers `6…23`** — running mask, enabled mask and the 16 per-rule states — so a
+> single FC 04 request (`4D 04 00 06 00 12 9E 0A`, 36 data bytes) fetches *everything* about the
+> rules and nothing else. Registers `4…5` (heating progress, heat-pump request count) sit directly
+> before that block and `24…27` (config status, command reject) directly after it.
 
 ### 1.1 Tank temperatures (registers 0 and 1)
 
@@ -120,18 +129,18 @@ givenToBoiler = value & 0x00FF    // emulated NTC value the boiler is being fed 
 * Feeding a *lower* value drives *more* heat: 25 °C ≈ maximum firing, 65 °C a gentle fire, 90 °C off.
 * Both fields are clamped to 100 on the wire.
 
-### 1.3 Heat-pump switch and request count (registers 2 and 6)
+### 1.3 Heat-pump switch and request count (registers 2 and 5)
 
 | Register | Meaning |
 | :--- | :--- |
 | 2 | Physical relay state: `1` = the heat pump is switched on |
-| 6 | How many rules are requesting it (e.g. `2` = `MinTemperatureRule` + `HighProductionYieldRule`) |
+| 5 | How many rules are requesting it (e.g. `2` = `MinTemperatureRule` + `HighProductionYieldRule`) |
 
 `HeatPumpControlRule` (bit 5) is the aggregator: with **one or more** active requests it closes the
-relay, at `0` it opens it. Register 6 > 0 with register 2 = 0 means `HeatPumpControlRule` itself is
-disabled or stopped — check its own state register `15` (`10 + 5`).
+relay, at `0` it opens it. Register 5 > 0 with register 2 = 0 means `HeatPumpControlRule` itself is
+disabled or stopped — check its own state register `13` (`8 + 5`).
 
-### 1.4 Heating progress (register 5)
+### 1.4 Heating progress (register 4)
 
 `0…100` measured against the aggregated setpoint, relative to the temperature at the start of the
 cycle. `0xFFFF` means the cycle ended in a **safety stop** (boiler sensor or efficiency timeout, or a
@@ -147,19 +156,21 @@ firmware refreshes the entire bank before replying, so a multi-register read is 
 
 Nothing in the device depends on **how often** you poll: every register is refreshed by the firmware
 as the data arrives, so your read interval only decides how fresh the copy you get is. A low-rate,
-split plan is perfectly fine — e.g. status `0…9` once a minute plus rule state `4…25` once every
-5 minutes is two small frames per minute, well inside any traffic budget, and it costs no flash
-writes (those happen only when the *state* changes).
+split plan is perfectly fine — e.g. the rule block `6…23` once every 5 minutes plus the temperatures
+`0…5` once a minute is two small frames per minute, well inside any traffic budget, and it costs no
+flash writes (those happen only when the *state* changes).
 
 | Need | Frame (FC 04) | Registers |
 | :--- | :--- | :--- |
 | Boiler status core | `4D 04 00 00 00 04 FF C5` | 0…3 — both temperatures, heat-pump relay, boiler setpoint / given temperature |
-| Status + counters | `4D 04 00 00 00 07 BF C4` | 0…6 — + heating progress and heat-pump request count |
-| Full status | `4D 04 00 00 00 0A 7E 01` | 0…9 — + enabled/running masks and config write status |
-| Rule detail | `4D 04 00 04 00 16 3E 09` | 4…25 — both masks and all 16 per-rule states |
+| Status + counters | `4D 04 00 00 00 06 7E 04` | 0…5 — + heating progress and heat-pump request count |
+| Status + rule masks | `4D 04 00 00 00 08 FF C0` | 0…7 — + running and enabled masks |
+| Rule summary | `4D 04 00 04 00 04 BE 04` | 4…7 — progress, request count, running mask, enabled mask |
+| **Rule API** (all rule data) | `4D 04 00 06 00 12 9E 0A` | 6…23 — running mask, enabled mask and all 16 per-rule states |
+| Rule API + counters | `4D 04 00 04 00 14 BF C8` | 4…23 — the above plus progress and request count |
 | Everything | `4D 04 00 00 00 1C FF CF` | 0…27 — all of the above in one frame (56 data bytes) |
 
-The reply carries `2 × N` data bytes (e.g. `0x0E` = 14 bytes for a 7-register read).
+The reply carries `2 × N` data bytes (e.g. `0x24` = 36 bytes for the 18-register rule block).
 
 > This does **not** hold for the configuration block: holding registers `200+` are **sparse**, so a
 > read range that spans a gap is answered with exception `02` — read one group per request (§4.1).
@@ -210,10 +221,10 @@ Rule state is deliberately split into three registers — they answer three diff
 | Register | Fact | Question it answers |
 | :--- | :--- | :--- |
 | **7** | **Enabled** mask (policy) | *"Which rules is the master allowing to act?"* |
-| **4** | **Running** mask (state) | *"Which rules are executing right now?"* |
-| **10 + bit** | per-rule **`RuleState`** | *"What exactly is this rule doing — and why is it not running?"* |
+| **6** | **Running** mask (state) | *"Which rules are executing right now?"* |
+| **8 + bit** | per-rule **`RuleState`** | *"What exactly is this rule doing — and why is it not running?"* |
 
-**Running is always a subset of Enabled.** When a rule stops, only register 4 changes — register 7
+**Running is always a subset of Enabled.** When a rule stops, only register 6 changes — register 7
 keeps reflecting the master's intent.
 
 ### 2.2 Rule IDs and masks
@@ -232,6 +243,10 @@ A rule ID is a single bit (`1 << bit`); the same value is the bit used in every 
 | 7…15 | — | spare rule slots | — | — | No rule behind them; their state registers read `0` |
 | 16 | `0x00010000` | *system / pseudo-rule* | — | configuration | **Not a rule** — it is the config group for display thresholds, sensor calibration and the log level. Only meaningful as a `CMD_CLEAR_CONFIG` bit |
 
+> **State registers are `8 + bit`**: MinTemp `8`, HighProd `9`, HotWaterBoost `10`, Legionella `11`,
+> LowTempBoost `12`, HeatPumpControl `13`, BoilerControl `14`. Rule bits 7…15 have no rule behind
+> them, so registers `15…23` always read `0`.
+
 The boot default policy (`0x0073`) is MinTemp + HighProd + LowTempBoost + HeatPumpControl +
 BoilerControl. It applies only until the first mask is ever sent; after that the master's mask is
 persisted and reloaded.
@@ -239,10 +254,10 @@ persisted and reloaded.
 > A rule added by a later firmware update starts **disabled** even if the stored mask was written
 > before it existed. Send a mask with its bit set (or `CMD_TRIGGER_RULE`) to bring it in.
 
-### 2.3 `RuleState` interpretation (registers 10…25)
+### 2.3 `RuleState` interpretation (registers 8…23)
 
-One register per rule bit; register `10 + bit` holds the state of the rule at that bit
-(Legionella = bit 3 → register 13).
+One register per rule bit; register `8 + bit` holds the state of the rule at that bit
+(Legionella = bit 3 → register 11).
 
 | Value | State | Meaning | What to do |
 | ---: | :--- | :--- | :--- |
@@ -256,7 +271,7 @@ Interpretation rules that remove most doubt:
 
 * `register 7` bit clear ⇔ `RuleState = 0` (`Disabled`). The enabled bit is the single source of
   truth for "may it act at all".
-* `register 4` bit set ⇔ `RuleState = 2` (`Running`). Both are derived from the same rule object, so
+* `register 6` bit set ⇔ `RuleState = 2` (`Running`). Both are derived from the same rule object, so
   they can never disagree.
 * `Idle` (1), `Completed` (3) and `Tripped` (4) are **persisted**: all three survive a reboot and are
   cleared by `CMD_TRIGGER_RULE`, or by clearing the rule's bit in the policy mask.
@@ -267,9 +282,9 @@ Interpretation rules that remove most doubt:
 
 ### 2.4 Worked example (Legionella cycle)
 
-Legionella is bit 3, mask `0x0008`, register `13` = `10 + 3`. Start policy: `0x0073`.
+Legionella is bit 3, mask `0x0008`, register `11` = `8 + 3`. Start policy: `0x0073`.
 
-| Phase | Reg 7 (enabled) | Reg 4 (running) | Reg 13 |
+| Phase | Reg 7 (enabled) | Reg 6 (running) | Reg 11 |
 | :--- | :--- | :--- | :--- |
 | Rule off (boot default) | `0x0073` | `0x0073` | `0` `Disabled` |
 | Enable it (`CMD_SET_RULES_MASK` `0x007B`) | `0x007B` | `0x007B` | `2` `Running` |
@@ -284,9 +299,10 @@ reads `0x007B / 0x0073 / 1` — the cycle does not restart by itself.
 
 ### 2.5 Reading it
 
-One FC 04 request for registers `4…7` (`4D 04 00 04 00 04 …`) returns running mask, progress,
-request count and enabled mask — enough for a supervisory overview. Read `4…25` (one request) when
-you also need the per-rule states.
+One FC 04 request for registers `6…23` (`4D 04 00 06 00 12 9E 0A`, 36 data bytes) returns the
+running mask, the enabled mask and all 16 per-rule states — **the complete rule API, and nothing
+else**. Read `4…23` (`4D 04 00 04 00 14 BF C8`) when you also want the heating progress and the
+heat-pump request count in the same frame.
 
 ---
 
@@ -307,7 +323,7 @@ protocol side: exact commands, masks and frames.
 
 There is no per-rule "enable/disable" command: the policy is always written as the **whole mask**, so
 to disable one rule you have to read the current enabled mask (input register 7), clear that one bit
-and write the result back (Recipe D). A disabled rule never appears in register 7 or 4 again, and
+and write the result back (Recipe D). A disabled rule never appears in register 7 or 6 again, and
 disabling it also clears any `Completed` / `Tripped` / `Idle` latch, so it comes back fresh when you
 re-enable it.
 
@@ -370,7 +386,7 @@ checking the cause).
 
 ### 3.3 Effect matrix
 
-| Command (ID) | Enabled mask (reg 7) | Running state (reg 4 / `RuleState`) | Latch (`Completed`/`Tripped`) | Persisted |
+| Command (ID) | Enabled mask (reg 7) | Running state (reg 6 / `RuleState`) | Latch (`Completed`/`Tripped`) | Persisted |
 | :--- | :--- | :--- | :--- | :--- |
 | `SET_RULES_MASK` (1) | set to the mask you send | newly enabled rules start (`Running`); newly disabled ones stop → `Disabled` | **cleared** when a bit is dropped, dropped latch included | yes |
 | `TRIGGER_RULE` (3) | bit is added (enabled) | starts the rule → `Running`; no-op if already running | cleared → the rule runs again | yes |
@@ -403,7 +419,7 @@ Req:  4D 10 03 E8 00 03 06 00 03 00 00 00 08 C6 B2
               1000    qty=3 bc=6  id=3 hi=0x0000 lo=0x0008
 Resp: 4D 10 03 E8 00 03 0E 74
 
-Verify (reg 13):  4D 04 00 0D 00 01 AE 05
+Verify (reg 11):  4D 04 00 0B 00 01 4E 04
 Resp:             4D 04 02 00 02 29 3F      -> 2 = Running
 ```
 
@@ -421,8 +437,8 @@ Write the new mask:          4D 10 03 E8 00 03 06 00 01 00 00 00 7B FE 97
 Resp:                        4D 10 03 E8 00 03 0E 74
 
 Verify (regs 4…7):           4D 04 00 04 00 04 BE 04
-Resp (example values):       4D 04 08 00 7B 00 2D 00 01 00 7B 38 7E
-                             running 0x007B | progress 45 % | requests 1 | enabled 0x007B
+Resp (example values):       4D 04 08 00 2D 00 01 00 7B 00 7B BE 64
+                             progress 45 % | requests 1 | running 0x007B | enabled 0x007B
 ```
 
 **C. Abort a running cycle, keep the rule enabled** — `CMD_CANCEL_RULE` (ID 4):
@@ -431,7 +447,7 @@ Resp (example values):       4D 04 08 00 7B 00 2D 00 01 00 7B 38 7E
 Req:  4D 10 03 E8 00 03 06 00 04 00 00 00 08 73 72
 Resp: 4D 10 03 E8 00 03 0E 74
 
-Verify (reg 13):  4D 04 00 0D 00 01 AE 05
+Verify (reg 11):  4D 04 00 0B 00 01 4E 04
 Resp:             4D 04 02 00 01 69 3E      -> 1 = Idle (enabled, not running)
 ```
 
@@ -441,14 +457,14 @@ Resp:             4D 04 02 00 01 69 3E      -> 1 = Idle (enabled, not running)
 Req:  4D 10 03 E8 00 03 06 00 01 00 00 00 73 FF 51   (mask 0x0073)
 Resp: 4D 10 03 E8 00 03 0E 74
 
-Verify (reg 13):  4D 04 00 0D 00 01 AE 05
+Verify (reg 11):  4D 04 00 0B 00 01 4E 04
 Resp:             4D 04 02 00 00 A8 FE      -> 0 = Disabled
 ```
 
 **E. A one-shot that already ran (`Completed` latch)**
 
 ```
-Verify (reg 13):  4D 04 00 0D 00 01 AE 05
+Verify (reg 11):  4D 04 00 0B 00 01 4E 04
 Resp:             4D 04 02 00 03 E8 FF      -> 3 = Completed (latched, never restarts by itself)
 
 Re-run:           4D 10 03 E8 00 03 06 00 03 00 00 00 08 C6 B2   (Recipe A)
@@ -464,7 +480,7 @@ Resp:                                   4D 10 03 E8 00 03 0E 74
 
 Keep sending while `HighProductionYieldRule` is enabled — at least every `watchdogTimeout`
 (register 211, default 10 min). If the data stops, the watchdog stops the heat pump. Verify through
-rule state register 11 (`10 + bit 1`) and thresholds 212 / 213.
+rule state register 9 (`8 + bit 1`) and thresholds 212 / 213.
 
 **G. Remote trip (emergency stop)** — IDs 201 / 202
 
@@ -475,12 +491,12 @@ Bottom probe:  4D 10 03 E8 00 03 06 00 CA 00 00 00 00 1B 64
 
 Effect:
 
-* both aggregators stop with a safety reason — registers 15 (`HeatPumpControlRule`) and
-  16 (`BoilerControlRule`) read `4` (`Tripped`) and stay latched across reboots;
+* both aggregators stop with a safety reason — registers 13 (`HeatPumpControlRule`) and
+  14 (`BoilerControlRule`) read `4` (`Tripped`) and stay latched across reboots;
 * the heat-pump relay opens (register 2 = `0`) and the emulated boiler sensor is driven to the
   90 °C idle sentinel;
 * register 3 snaps to the idle snapshot `0x5A5A` (setpoint `90` / temperature given to the boiler
-  `90`) and register 5 reads **`0xFFFF`** — every stop publishes that snapshot, so no stale values
+  `90`) and register 4 reads **`0xFFFF`** — every stop publishes that snapshot, so no stale values
   from the finished cycle remain.
 
 Re-arm both aggregators once the cause is cleared:
@@ -499,7 +515,7 @@ System only       (0x00010000): 4D 10 03 E8 00 03 06 00 02 00 01 00 00 AB 74
 Resp:                             4D 10 03 E8 00 03 0E 74
 ```
 
-Verify with input registers 8 and 27 — the bits of the cleared groups disappear.
+Verify with input registers 24 and 27 — the bits of the cleared groups disappear.
 
 **I. Take every demand-producing rule out of service, keep hardware control** — policy mask `0x0060`:
 
@@ -520,8 +536,8 @@ to drive the hardware.
 
 | Disabled | Immediate effect | Why nothing can undo it |
 | :--- | :--- | :--- |
-| bit 5 — heat pump | the rule's `onStop()` releases the relay (pin back to its open-drain idle state) and reports the request count as `0` → **reg 2 = 0, reg 6 = 0** | `CMD_RELAY_CTRL_ON` is delivered only to rules that are `Running`, and `toggleHeatPump(true)` is called **only** by this rule |
-| bit 6 — boiler | `stop()` drives the emulated NTC to the 90 °C off sentinel (pot step 232) and publishes the idle snapshot → **reg 3 = `0x5A5A`, reg 5 = 0** | `CMD_BOILER_*` is delivered only to `Running` rules, and `setOutputTemperature()` is called **only** by this rule (plus one forced 90 °C in `Application::setup()`) |
+| bit 5 — heat pump | the rule's `onStop()` releases the relay (pin back to its open-drain idle state) and reports the request count as `0` → **reg 2 = 0, reg 5 = 0** | `CMD_RELAY_CTRL_ON` is delivered only to rules that are `Running`, and `toggleHeatPump(true)` is called **only** by this rule |
+| bit 6 — boiler | `stop()` drives the emulated NTC to the 90 °C off sentinel (pot step 232) and publishes the idle snapshot → **reg 3 = `0x5A5A`, reg 4 = 0** | `CMD_BOILER_*` is delivered only to `Running` rules, and `setOutputTemperature()` is called **only** by this rule (plus one forced 90 °C in `Application::setup()`) |
 
 Both devices are additionally forced into the safe state at boot — the relay pin is released in the
 `BoilerController` constructor, and `setup()` writes relay OFF + 90 °C before the engine starts
@@ -532,11 +548,11 @@ because nothing is being driven any more.
 **Fingerprint of an active kill-switch** — the demand rules keep running, nothing actuates:
 
 ```
-reg 4              → bits of the demand rules (e.g. 0x0013: MinTemp + HighProd + LowTempBoost)
-reg 15 / reg 16    → 0 (Disabled)   <- the aggregators that would actuate that demand
+reg 6              → bits of the demand rules (e.g. 0x0013: MinTemp + HighProd + LowTempBoost)
+reg 13 / reg 14    → 0 (Disabled)   <- the aggregators that would actuate that demand
 reg 2              → 0              (heat-pump relay open)
-reg 6              → 0              (no registered heat-pump requests)
-reg 3 / reg 5      → 0x5A5A / 0     (boiler told "already at 90 °C")
+reg 5              → 0              (no registered heat-pump requests)
+reg 3 / reg 4      → 0x5A5A / 0     (boiler told "already at 90 °C")
 ```
 
 **The one real caveat — `CMD_TRIGGER_RULE` re-enables.** `TRIGGER_RULE` (ID 3) is defined as "start
@@ -558,9 +574,9 @@ its own programme can still fire for other reasons.
 
 ### 3.6 Operating patterns — a manual one-shot and a seasonal switch
 
-**Manual "boost now": `HotWaterBoostRule`, bit 2, mask `0x0004`, state register `12`.** It is a
+**Manual "boost now": `HotWaterBoostRule`, bit 2, mask `0x0004`, state register `10`.** It is a
 one-shot: on start it requests register `216` (default 65 °C) from the boiler and **completes**
-(state register 12 → `3`) as soon as the top probe reaches that target.
+(state register 10 → `3`) as soon as the top probe reaches that target.
 
 | Way | Commands | Notes |
 | :--- | :--- | :--- |
@@ -572,12 +588,12 @@ Fire it (trigger):  4D 10 03 E8 00 03 06 00 03 00 00 00 04 C6 B7
 Allow it (mask):    4D 10 03 E8 00 03 06 00 01 00 00 00 77 FE 92   (default policy + bit 2)
 ```
 
-Verify with a single-register read of `10 + bit`: `4D 04 00 0C 00 01 FF C5` for the boost
-(register 12) and `4D 04 00 0E 00 01 5E 05` for the seasonal rule (register 14) — `2` = running, `3` =
+Verify with a single-register read of `8 + bit`: `4D 04 00 0A 00 01 1F C4` for the boost
+(register 10) and `4D 04 00 0C 00 01 FF C5` for the seasonal rule (register 12) — `2` = running, `3` =
 completed. Firing it on an already-hot tank completes it immediately (the first temperature
 notification is already ≥ target), which is harmless.
 
-**Seasonal switch: `LowTemperatureBoostRule`, bit 4, mask `0x0010`, state register `14`.** The
+**Seasonal switch: `LowTemperatureBoostRule`, bit 4, mask `0x0010`, state register `12`.** The
 default policy `0x0073` already contains it, so a seasonal scheduler sends exactly two frames per
 year:
 
@@ -647,7 +663,7 @@ including the register it shows up in.
 | 216 | HotWaterBoost (2) | Target temp | u8 / °C | 65 | 25…89 | `HotWaterBoostRule`: the boiler request it sends (→ reg 3 high byte) and the completion threshold — reaching it latches the rule `Completed` |
 | 232 | LowTempBoost (4) | Trigger temp | u8 / °C | 30 | 20…88 | `LowTemperatureBoostRule`: requests the boiler when the top probe ≤ this. Must be **< 233** |
 | 233 | LowTempBoost (4) | Target temp | u8 / °C | 36 | 25…89 | The boiler request value (→ reg 3 high byte); released at ≥ this. Must be **> 232** |
-| 248 | BoilerControl (6) | Sensor timeout | u8 / min | 15 | 15…255 | `BoilerControlRule` safety: without a top-probe update for this long the boiler is driven to idle and the rule stops itself with `Tripped` (reg 16 = `4`, reg 5 = `0xFFFF`) |
+| 248 | BoilerControl (6) | Sensor timeout | u8 / min | 15 | 15…255 | `BoilerControlRule` safety: without a top-probe update for this long the boiler is driven to idle and the rule stops itself with `Tripped` (reg 14 = `4`, reg 4 = `0xFFFF`) |
 | 249 | BoilerControl (6) | Efficiency timeout | u8 / min | 30 | 30…255 | Safety: if the top probe has not risen by ≥ 1.5 °C within this time from the start of a cycle, the boiler is stopped and the rule stops itself with `Tripped` (assumed boiler fault) |
 | 250 | BoilerControl (6) | Heat offset | u8 / °C | 10 | 0…30 | Emulated NTC value = **top probe − this** (→ reg 3 low byte). `0` feeds the tank temperature itself, so the boiler sees no deficit and does not fire; higher = more aggressive firing |
 | 328 | System / Display (16) | Top cold→medium | u8 / °C | 35 | 35…99 | Top-probe `status` becomes `Medium` at ≥ this (the status field of reg 0). Must be **< 329** |
@@ -676,9 +692,9 @@ including the register it shows up in.
   floor.
 * **Cross-parameter** — the lower value of a pair must be **strictly** smaller: `201 > 200`,
   `233 > 232`, `329 > 328`, `331 > 330`.
-* **Rejected** write → the register is reverted to its previous value and input register **9** reads
+* **Rejected** write → the register is reverted to its previous value and input register **25** reads
   `0xFFFF`.
-* **Accepted** write → input register **9** reads `0x0000`.
+* **Accepted** write → input register **25** reads `0x0000`.
 
 ### 4.4 Write status and the FC 06 caveat
 
@@ -688,7 +704,7 @@ a rejected value is visible in the **following** reply onwards:
 
 ```
 Write:            4D 06 00 C9 00 37 16 2E          (register 201 = 55)
-Read status:      4D 04 00 09 00 01 EF C4
+Read status:      4D 04 00 19 00 01 EE 01
 Resp:             4D 04 02 00 00 A8 FE             -> 0x0000 accepted
                             ... FF FF A9 4E        -> 0xFFFF rejected
 Read the value:   4D 03 00 C9 00 01 5A 38          (read-back of register 201)
@@ -741,7 +757,7 @@ thermometer and write the **measured** difference, which may just as well be neg
   register, e.g. `v250`) and reloaded at boot, so it survives power cycles.
 * A write that **does not change** the value is accepted but **not** written to flash — safe to
   re-send a whole configuration block periodically.
-* Input register **8** (bits 0…15, rule groups) and **27** (bits 16…31, system group) report which
+* Input register **24** (bits 0…15, rule groups) and **27** (bits 16…31, system group) report which
   groups hold at least one override.
 * A firmware update that changes the register layout — or merely **narrows** a range — discards the
   stored overrides on the first boot (the namespace carries a layout version `cfgver`), so a stale
@@ -765,7 +781,7 @@ group, using the same bit positions as §4.1:
 
 Handy masks (frames verified, see Recipe H): `0xFFFFFFFF` = everything, `0x0000FFFF` = all rule
 groups, `0x00010000` = the system group, `0x00000002` = HighProd only. Cleared parameters revert to
-their compiled defaults and their bits disappear from registers 8 / 27.
+their compiled defaults and their bits disappear from registers 24 / 27.
 
 ### 4.8 Log level (register 334)
 
@@ -797,11 +813,11 @@ their compiled defaults and their bits disappear from registers 8 / 27.
 
 | Step | Action | Frame | Result to check |
 | ---: | :--- | :--- | :--- |
-| 1 | Read the override mask halves | FC 04, input regs 8 (+27) | which groups hold overrides |
+| 1 | Read the override mask halves | FC 04, input regs 24 (+27) | which groups hold overrides |
 | 2 | Read the current values | FC 03, one group per request | baseline |
-| 3 | Optionally reset the groups you are about to write | `CMD_CLEAR_CONFIG` (Recipe H) | regs 8 / 27 clear |
+| 3 | Optionally reset the groups you are about to write | `CMD_CLEAR_CONFIG` (Recipe H) | regs 24 / 27 clear |
 | 4 | Write the new values | FC 06, or FC 16 for several registers | holding registers |
-| 5 | Verify | input reg 9 + read-back | `0x0000`, expected values |
+| 5 | Verify | input reg 25 + read-back | `0x0000`, expected values |
 
 * Read **one group per request** — the config block is sparse and an unregistered address returns a
   Modbus exception.
@@ -822,15 +838,18 @@ pasted into a test tool as-is. For a different payload, compute the CRC as usual
 
 | Purpose | Request | Registers |
 | :--- | :--- | :--- |
-| Whole status | `4D 04 00 00 00 0A 7E 01` | 0…9 |
 | Temperatures, relay, setpoint | `4D 04 00 00 00 04 FF C5` | 0…3 |
-| Rule summary | `4D 04 00 04 00 04 BE 04` | running, progress, requests, enabled |
-| Full status incl. rule states | `4D 04 00 04 00 16 3E 09` | 4…25 |
+| Status + counters | `4D 04 00 00 00 06 7E 04` | 0…5 |
+| Whole status (+ rule masks) | `4D 04 00 00 00 08 FF C0` | 0…7 |
+| Rule summary | `4D 04 00 04 00 04 BE 04` | 4…7 — progress, requests, running, enabled |
+| **Rule API (all rule data)** | `4D 04 00 06 00 12 9E 0A` | 6…23 |
+| Rule API + counters | `4D 04 00 04 00 14 BF C8` | 4…23 |
 | Everything (whole input bank) | `4D 04 00 00 00 1C FF CF` | 0…27 |
+| Running mask | `4D 04 00 06 00 01 DF C7` | 6 |
 | Enabled mask | `4D 04 00 07 00 01 8E 07` | 7 |
-| Config override mask (low half) | `4D 04 00 08 00 01 BE 04` | 8 |
-| Write status | `4D 04 00 09 00 01 EF C4` | 9 |
-| One rule state (Legionella) | `4D 04 00 0D 00 01 AE 05` | 13 |
+| One rule state (Legionella) | `4D 04 00 0B 00 01 4E 04` | 11 |
+| Config override mask (low half) | `4D 04 00 18 00 01 BF C1` | 24 |
+| Write status | `4D 04 00 19 00 01 EE 01` | 25 |
 | Last rejected host command | `4D 04 00 1A 00 01 1E 01` | 26 |
 
 Sample responses (values illustrative):
@@ -845,7 +864,7 @@ Sample responses (values illustrative):
 4D 04 02 41 2E 18 B2        reg 3: setpoint 65 °C, given to boiler 46 °C
 4D 04 02 C3 50 F8 32        reg 0: probe fault (status 5 = Error)
 4D 04 02 00 0B E9 39        reg 26: command ID 11 was rejected
-4D 04 08 00 7B 00 2D 00 01 00 7B 38 7E    regs 4…7: running 0x007B, progress 45 %, requests 1, enabled 0x007B
+4D 04 08 00 2D 00 01 00 7B 00 7B BE 64    regs 4…7: progress 45 %, requests 1, running 0x007B, enabled 0x007B
 ```
 
 ### 5.2 Read configuration (FC 03)
@@ -917,9 +936,9 @@ documentation convention `3xxxx` / `4xxxx` maps onto them as `- 30001` / `- 4000
 | Request | Expected reply | To verify |
 | :--- | :--- | :--- |
 | `4D 04 00 00 00 04 FF C5` | `4D 04 08 <8 data bytes> <CRC>` | byte count `0x08`, registers 0…3 in order |
-| `4D 04 00 00 00 07 BF C4` | `4D 04 0E <14 data bytes> <CRC>` | count `0x0E` |
-| `4D 04 00 00 00 0A 7E 01` | `4D 04 14 <20 data bytes> <CRC>` | count `0x14` |
-| `4D 04 00 04 00 16 3E 09` | `4D 04 2C <44 data bytes> <CRC>` | count `0x2C` |
+| `4D 04 00 00 00 08 FF C0` | `4D 04 10 <16 data bytes> <CRC>` | count `0x10` |
+| `4D 04 00 06 00 12 9E 0A` | `4D 04 24 <36 data bytes> <CRC>` | count `0x24` — the rule API |
+| `4D 04 00 04 00 14 BF C8` | `4D 04 28 <40 data bytes> <CRC>` | count `0x28` |
 | `4D 04 00 00 00 1C FF CF` | `4D 04 38 <56 data bytes> <CRC>` | count `0x38` — the whole bank |
 | `4D 03 00 C8 00 02 4B F9` | `4D 03 04 <4 data bytes> <CRC>` | config group MinTemp (200, 201) |
 | `4D 03 00 CA 00 04 6A 3B` | `4D 83 02 01 26` | **exception 02** — `202`/`203` are not registered (config gap) |
@@ -931,15 +950,15 @@ have fixed CRCs and are given in full.)
 
 Invariants worth eyeballing in any status reply (they catch a stale or misplaced register):
 
-* the reply's byte count is exactly `2 × N` (`0x08`, `0x0E`, `0x14`, `0x2C`, `0x38`);
+* the reply's byte count is exactly `2 × N` (`0x08`, `0x10`, `0x24`, `0x28`, `0x38`);
 * values come back in **ascending address order**, **high byte first** per register;
 * registers 0/1: `status = value / 10000` ∈ {1 `Low`, 2 `Medium`, 3 `High`, 5 `Error`},
   `temp = (value % 10000) / 10.0` within 0…95 °C;
 * register 3: `setpoint = value >> 8` (25…85, `90` = idle), `given = value & 0xFF`;
-* register 4 (running) is always a **subset** of register 7 (enabled);
-* register 5: `0…100`, or `0xFFFF` after a safety stop;
-* registers 10…25: `0…4` (`RuleState`); the bits with no rule behind them read `0`;
-* register 9: only `0x0000` or `0xFFFF`; register 26: `0` or a rejected command ID.
+* register 6 (running) is always a **subset** of register 7 (enabled);
+* register 4: `0…100`, or `0xFFFF` after a safety stop;
+* registers 8…23: `0…4` (`RuleState`); the bits with no rule behind them read `0`;
+* register 25: only `0x0000` or `0xFFFF`; register 26: `0` or a rejected command ID.
 
 **Exception codes** the slave can return (`<function code> | 0x80`, then the code):
 
@@ -962,12 +981,12 @@ order. The physical RS485 layer is the only part that needs a live master to con
 
 | Symptom | Read first | Likely cause / fix |
 | :--- | :--- | :--- |
-| FC 06 reply looks fine but the value did not change | input reg 9 + read-back | rejected by range or pair validation (reg 9 = `0xFFFF`) — the register was reverted |
-| A rule will not restart | reg `10 + bit` = 3 or 4 | `Completed` / `Tripped` latch → `CMD_TRIGGER_RULE` with its bit |
-| A rule never runs at all | reg 7 bit, reg `10 + bit` = 0 | disabled by policy → `CMD_SET_RULES_MASK` with its bit set |
-| Heat pump never switches on | regs 6, 2, state reg 15 | no active request, or `HeatPumpControlRule` disabled / stopped |
+| FC 06 reply looks fine but the value did not change | input reg 25 + read-back | rejected by range or pair validation (reg 25 = `0xFFFF`) — the register was reverted |
+| A rule will not restart | reg `8 + bit` = 3 or 4 | `Completed` / `Tripped` latch → `CMD_TRIGGER_RULE` with its bit |
+| A rule never runs at all | reg 7 bit, reg `8 + bit` = 0 | disabled by policy → `CMD_SET_RULES_MASK` with its bit set |
+| Heat pump never switches on | regs 5, 2, state reg 13 | no active request, or `HeatPumpControlRule` disabled / stopped |
 | Heat pump runs but the boiler does not fire | reg 3 low byte, reg 250 | no boiler request (low byte `90`) or heat offset `0` → no deficit for the boiler |
-| Boiler keeps firing although the tank is warm | reg 5, reg 249, state reg 16 | efficiency timeout / safety stop — check the device log |
+| Boiler keeps firing although the tank is warm | reg 4, reg 249, state reg 14 | efficiency timeout / safety stop — check the device log |
 | Tank goes above the expected temperature | reg 3 high byte, requester states | another requester asks for more (HotWaterBoost `216`, Legionella 75 °C) — the aggregated request is the hottest |
 | Temperature reads `50000` (`0xC350`) | regs 0 / 1 | `status 5 = Error`: probe out of range **after** calibration (0…95 °C) — check wiring, then `332` / `333` |
 | Reported temperature is off by a constant | regs 0 / 1 vs. a reference | set the calibration offsets (§4.5) |
@@ -976,8 +995,8 @@ order. The physical RS485 layer is the only part that needs a live master to con
 | The PV rule stops by itself after a while | reg 211 | watchdog — send `NOTIFY_ENERGY_BALANCE` at least every `watchdogTimeout` minutes |
 | Modbus exception `02` when reading config | requested range | unregistered address: the config block is sparse, read one group per request |
 | Nothing happens after enabling a rule | reg 7 | the aggregators (bits 5, 6) are disabled — re-enable them (mask `0x0060` or the default `0x0073`) |
-| Behaviour changed after a firmware update | regs 8 / 27 | the layout version guard discarded the stored config overrides and/or rule masks — re-apply them |
-| Relay/pot never moves although the demand rules are `Running` | regs 15 / 16 (= `0`), reg 2, reg 6 | an aggregator is disabled — an active **kill-switch** (§3.5); re-enable it with `CMD_SET_RULES_MASK` including bit 5/6 |
+| Behaviour changed after a firmware update | regs 24 / 27 | the layout version guard discarded the stored config overrides and/or rule masks — re-apply them |
+| Relay/pot never moves although the demand rules are `Running` | regs 13 / 14 (= `0`), reg 2, reg 5 | an aggregator is disabled — an active **kill-switch** (§3.5); re-enable it with `CMD_SET_RULES_MASK` including bit 5/6 |
 
 ---
 
@@ -997,10 +1016,14 @@ Known limitations:
 * Only the function codes listed on the first page are implemented; there is no FC 05/15 and no
   Modbus diagnostics sub-function.
 * The config block is intentionally sparse — reading across a gap returns an exception.
-* The live **NACK round trip** (writing an out-of-range value and reading register 9 back from a real
+* The live **NACK round trip** (writing an out-of-range value and reading register 25 back from a real
   master) has not been exercised on hardware yet; the validation logic itself is code-verified.
 * A stopped rule keeps its state: `Idle`, `Completed` and `Tripped` are all persisted, so after a
   reboot the device never resumes a cycle that was stopped or cancelled before the power loss.
+* The **input-register map was reordered** (see §1): the rule data now lives in `6…23`, progress and
+  request count in `4…5`, the config-override mask halves in `24` / `27`. A master written against an
+  older layout has to be re-mapped. The **holding** registers (device ID `21`/`22`, config
+  `200…334`, commands `1000…1002`) and everything stored in NVS are unchanged.
 
 
 

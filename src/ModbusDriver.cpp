@@ -7,13 +7,13 @@
 #define BOTTOM_TANK_TEMP_REGISTER 1
 #define BOILER_RELAY_REGISTER 2
 #define BOILER_TEMPS_REGISTER 3
-#define RUNNING_RULES_MASK_REGISTER 4
-#define BOILER_PROGRESS_REGISTER 5
-#define HEAT_PUMP_REQUESTS_REGISTER 6
+#define BOILER_PROGRESS_REGISTER 4
+#define HEAT_PUMP_REQUESTS_REGISTER 5
+#define RUNNING_RULES_MASK_REGISTER 6
 #define ENABLED_RULES_MASK_REGISTER 7
-#define CONFIG_OVERRIDE_MASK_REGISTER 8
-#define CONFIG_WRITE_STATUS_REGISTER 9
-#define RULE_STATE_BASE_REGISTER 10
+#define RULE_STATE_BASE_REGISTER 8
+#define CONFIG_OVERRIDE_MASK_REGISTER 24
+#define CONFIG_WRITE_STATUS_REGISTER 25
 #define RULE_COUNT 16
 #define HOST_CMD_REJECT_REGISTER 26
 #define SYSTEM_OVERRIDE_MASK_REGISTER 27
@@ -63,7 +63,8 @@ void ModbusDriver::initializeTaskLoop() {
     _serialPort.addIreg(CONFIG_OVERRIDE_MASK_REGISTER);
     _serialPort.addIreg(CONFIG_WRITE_STATUS_REGISTER);
 
-    // Per-rule lifecycle state: one input register per rule bit (10 + bitpos).
+    // Per-rule lifecycle state: one input register per rule bit (8 + bitpos),
+    // kept right after the two rule masks so 6..23 is a single-request rule block.
     for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
         _serialPort.addIreg(RULE_STATE_BASE_REGISTER + bit, 0);
     }
@@ -88,6 +89,16 @@ void ModbusDriver::initializeTaskLoop() {
     _serialPort.addHreg(CMD_TYPE_REG);
     _serialPort.addHreg(CMD_LOW_REG);
     _serialPort.addHreg(CMD_HIGH_REG);
+
+    // One line that pins the input-bank layout to the compiled constants, so a master (or the
+    // boot log) can verify the map without guessing.
+    Log.noticeln("[MODBUS] Slave %d | input: status 0-3, counters %d-%d, rule block %d-%d "
+                 "(running %d, enabled %d, state %d+bit), config/cmd %d-%d",
+                 _serialPort.getSlaveId(),
+                 BOILER_PROGRESS_REGISTER, HEAT_PUMP_REQUESTS_REGISTER,
+                 RUNNING_RULES_MASK_REGISTER, RULE_STATE_BASE_REGISTER + RULE_COUNT - 1,
+                 RUNNING_RULES_MASK_REGISTER, ENABLED_RULES_MASK_REGISTER, RULE_STATE_BASE_REGISTER,
+                 CONFIG_OVERRIDE_MASK_REGISTER, SYSTEM_OVERRIDE_MASK_REGISTER);
 
     xTaskCreate([](void *ptr) {
         static_cast<ModbusDriver*>(ptr)->onSerialDataReceived();
