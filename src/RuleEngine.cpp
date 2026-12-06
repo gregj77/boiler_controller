@@ -20,8 +20,11 @@ RuleEngine::RuleEngine(ParameterRegistry& parameterRegistry) noexcept
      , _lastRejectedHostCommand(0)
      , _heatingProgress(0)
      , _heatPumpRequests(0)
-     , _boilerSetpoint(0)
-     , _boilerOutputTemp(0)
+     // Start at the 90 °C off sentinel ("no demand"): input register 3 is assembled from these two
+     // fields, so without it the very first reply would report 0 — which the boiler reads as
+     // "heat at maximum" — until the first command of a rule has been processed.
+     , _boilerSetpoint(static_cast<uint16_t>(InternalCommandID::CMD_BOILER_OFF))
+     , _boilerOutputTemp(static_cast<uint16_t>(InternalCommandID::CMD_BOILER_OFF))
      , _parameterRegistry(parameterRegistry)
      , _nvsReady(false) {
     for (uint8_t bit = 0; bit < RULE_BIT_COUNT; ++bit) {

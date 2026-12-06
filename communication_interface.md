@@ -126,8 +126,19 @@ givenToBoiler = value & 0x00FF    // emulated NTC value the boiler is being fed 
 
 * `90` is the **off sentinel in both fields**: with no heat demand the emulated sensor is driven to
   90 °C, so the boiler sees "already hot" and stops firing.
+* With **no heat demand both fields read `90`** — the packed register is exactly `0x5A5A`. That idle
+  value is set from **start-up** (the engine holds the off sentinel until a rule says otherwise) and
+  is re-published on **every stop**, so register 3 never reports a power-on `0` — which the boiler
+  would read as "heat at maximum".
+* `setpoint ≥ 90` ⇔ **no active request** (every requesting parameter is capped at 89), so the high
+  byte alone tells you whether anyone wants heat; a low byte of `90` means the boiler is being told
+  "already hot" (idle, or a tank already at/above 90 °C with a small offset).
 * Feeding a *lower* value drives *more* heat: 25 °C ≈ maximum firing, 65 °C a gentle fire, 90 °C off.
-* Both fields are clamped to 100 on the wire.
+* Both fields are clamped to 100 on the wire; the low byte becomes `0` if `top probe − offset` goes
+  negative (`0` = maximum firing) — e.g. top probe 20 °C with heat offset 30 would otherwise be −10.
+* Every **change** of this register is traced on the console as
+  `T: [MODBUS] reg 3 = 0x5a5a (setpoint 90 °C, given 90 °C)` (default TRACE level, §4.8), so the
+  boiler link can be watched without a Modbus master attached.
 
 ### 1.3 Heat-pump switch and request count (registers 2 and 5)
 

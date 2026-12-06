@@ -522,7 +522,9 @@ the formatting and the UART traffic.
   states, and a missing key simply means "nothing was cancelled before the update".
 - Every stop (cancel / `Completed` / `Tripped`) makes `BoilerControlRule` publish the idle snapshot
   (setpoint `90`, given temperature `90`, progress `0`, or `0xFFFF` for a safety stop), so input
-  registers 3 and 4 can never keep values from a cycle that is already over. Its boiler safety
+  registers 3 and 4 can never keep values from a cycle that is already over — and the engine already
+  holds the same idle sentinel at start-up, so register 3 reads `0x5A5A` (90/90) from the very first
+  reply. Its boiler safety
   timeouts (registers `248`/`249`) call `dispatcher.stopRule(..., Tripped)`, so the fault is visible
   in the rule state instead of only in the log.
 - **Boot / re-trigger transient (fixed):** `BoilerControlRule` now emulates `top-probe − heat offset`

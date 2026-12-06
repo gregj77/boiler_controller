@@ -196,6 +196,13 @@ void ModbusDriver::onBoilerTemperatures(uint16_t setpointCelsius, uint16_t outpu
     const uint8_t setpoint = (setpointCelsius > 100) ? 100 : static_cast<uint8_t>(setpointCelsius);
     const uint8_t output   = (outputCelsius   > 100) ? 100 : static_cast<uint8_t>(outputCelsius);
     const uint16_t data = static_cast<uint16_t>((static_cast<uint16_t>(setpoint) << 8) | output);
+    // Change-gated trace: one line per actual change, so the boiler link stays observable at the
+    // default TRACE level without flooding the console (this runs on every main-loop iteration).
+    if (data != _lastBoilerTemps) {
+        _lastBoilerTemps = data;
+        Log.traceln("[MODBUS] reg %d = 0x%x (setpoint %d °C, given %d °C)",
+                    BOILER_TEMPS_REGISTER, data, setpoint, output);
+    }
     _serialPort.Ireg(BOILER_TEMPS_REGISTER, data);
 }
 

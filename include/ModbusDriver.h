@@ -27,6 +27,10 @@ class ModbusDriver final {
         // apart from an internal registry change (e.g. CMD_CLEAR_CONFIG).
         uint16_t _lastConfigHw[MAX_CONFIG_PARAMETERS] = {};
 
+        // Last packed word written to the boiler status register (3).  Used only to keep the
+        // change-gated trace sparse; 0xFFFF so the first (boot) value always gets logged.
+        uint16_t _lastBoilerTemps = 0xFFFF;
+
     public:
         explicit ModbusDriver(uint8_t slaveId, RuleEngine& ruleEngine, ParameterRegistry& parameterRegistry) noexcept;
         ModbusDriver() = delete;
