@@ -164,6 +164,41 @@ The reply carries `2 × N` data bytes (e.g. `0x0E` = 14 bytes for a 7-register r
 > This does **not** hold for the configuration block: holding registers `200+` are **sparse**, so a
 > read range that spans a gap is answered with exception `02` — read one group per request (§4.1).
 
+### 1.6 Multi-drop bus — this device among other Modbus slaves
+
+The bus may carry several slaves; this one is a **pure listener** and cannot disturb the others:
+
+* **Frames for other addresses are discarded before anything happens.** `ModbusSerial::receive()`
+  checks the address first and returns `false` for anything that is neither the slave ID (`77`) nor
+  `0xFF` — so no register is touched and **no reply is transmitted** (`sendPDU()` is only reached when
+  that check passed).
+* **Replies always carry `0x4D` as the first byte** (`sendPDU()` writes the slave ID), so the other
+  devices ignore them exactly the same way this one ignores theirs.
+* **The RS485 driver is enabled by hardware, only while transmitting** —
+  `UART_MODE_RS485_HALF_DUPLEX` + `DIR_PIN` = GPIO 18 via `uart_set_pin()`; the library's own
+  `txenPin` toggling is inactive (`txenPin = -1`, two-argument constructor). The transceiver therefore
+  never holds the bus during somebody else's frame.
+* Registers are **per device** — this device's register `1000` has nothing to do with another
+  device's register `1000`.
+
+**Address rules for a shared bus — and two traps in this library:**
+
+| Rule | Why |
+| :--- | :--- |
+| Use **1…247**, all different | `77` is this device's *compiled* address (`#define SLAVE_ID 77`) |
+| **Never use `255` (`0xFF`)** | the library treats `0xFF` as *broadcast*: a write addressed to another device that happened to use 255 would also be **executed here** (and not answered) |
+| Address `0` (the spec's broadcast) is **ignored** here | `0 != 0xFF` and `0 != 77` → broadcast commands are *not* executed by this device |
+
+**Practical checklist:** identical serial format on every device (**9600 8N1**), exactly one master,
+no pipelining (the library reads "whatever is currently in the buffer" as one frame, so two
+back-to-back frames can merge and the answer is lost — a retry is then needed), 120 Ω termination at
+both trunk ends, common ground, short stubs, and expect noise in a boiler room (VFDs) — it is rejected
+by the address + CRC check, but an occasional retry is normal.
+
+**Which slave is this?** `4D 11 F4 EC` (FC 11, Report Server ID) answers with the ID byte `77`, and
+`4D 03 00 15 00 02 DB C3` reads holding registers 21…22 = `0x0000, 0x004D`. Both are handy on a bus
+with several devices.
+
 ---
 
 ## 2. Rule state query and interpretation
