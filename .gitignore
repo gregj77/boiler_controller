@@ -5,6 +5,7 @@
 .vscode/ipch
 # Prerequisites
 *.d
+*.log
 
 # Compiled Object files
 *.slo

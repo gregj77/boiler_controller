@@ -54,7 +54,8 @@ void HighProductionYieldRule::checkActivationConditions(ICommandDispatcher& disp
 
         if (!_isRequested) {
             if (_currentBalance <= cfg.pvThreshold) {
-                if (_productionStartTime == 0) {
+                if (!_productionArmed) {
+                    _productionArmed = true;
                     _productionStartTime = now;
                     Log.verboseln("[HIGH_PROD_RULE] Detected potential high production (balance: %d W), starting confirmation timer", _currentBalance);
                 }
@@ -64,6 +65,7 @@ void HighProductionYieldRule::checkActivationConditions(ICommandDispatcher& disp
                 }
             } else {
                 // not enough production.... 
+                _productionArmed = false;
                 _productionStartTime = 0;
             }
         } 
@@ -93,6 +95,7 @@ void HighProductionYieldRule::onTimer(ICommandDispatcher& dispatcher) {
             if (minTimePassed) {
                 Log.errorln("[HIGH_PROD_RULE] WATCHDOG: Connection lost and min run time reached - STOP");
                 _isRequested = false;
+                _productionArmed = false;
                 _productionStartTime = 0;
                 dispatcher.dispatchCommand({CMD_RELAY_CTRL_OFF, getId()});
             } 

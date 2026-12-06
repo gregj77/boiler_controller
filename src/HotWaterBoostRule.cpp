@@ -1,15 +1,20 @@
 #include <Arduino.h>
 #include <ArduinoLog.h>
 #include "HotWaterBoostRule.h"
+#include "ParameterRegistry.h"
 #include "RuleSetup.h"
 #include "ICommandDispatcher.h"
 
-HotWaterBoostRule::HotWaterBoostRule() noexcept {
+HotWaterBoostRule::HotWaterBoostRule(const ParameterRegistry& registry) noexcept
+: _registry(registry) {
 }
 
 void HotWaterBoostRule::onInit(ICommandDispatcher& dispatcher) {      
-    dispatcher.dispatchCommand({CMD_BOILER_65_DEGREES, getId()});
-    Log.noticeln("[HOT_WATER_BOOST_RULE] Hot water boost activated, requesting 65 °C");
+    const HotWaterBoostParams cfg = _registry.getConfig<HotWaterBoostParams>(getId());
+    // The command ID *is* the requested temperature, so the configured upper threshold
+    // is dispatched directly (the ladder spans 25…89 °C — enforced by the reg 216 range).
+    dispatcher.dispatchCommand({cfg.targetTemp, getId()});
+    Log.noticeln("[HOT_WATER_BOOST_RULE] Hot water boost activated, requesting %d °C", cfg.targetTemp);
 }
 
 void HotWaterBoostRule::processCommand(const Command& cmd, ICommandDispatcher& dispatcher) {
@@ -17,10 +22,11 @@ void HotWaterBoostRule::processCommand(const Command& cmd, ICommandDispatcher& d
         return;
     }
     
+    const HotWaterBoostParams cfg = _registry.getConfig<HotWaterBoostParams>(getId());
     float currentTemp = cmd.data / 100.0f;
-    if (currentTemp >= 65.0f) {
+    if (currentTemp >= cfg.targetTemp) {
         dispatcher.dispatchCommand({CMD_BOILER_OFF, getId()});  
-        dispatcher.disableRule(*this);
+        dispatcher.stopRule(*this, StopReason::Completed);
         Log.noticeln("[HOT_WATER_BOOST_RULE] Target temperature reached (%F °C), deactivating hot water boost", currentTemp);
     }
 }   

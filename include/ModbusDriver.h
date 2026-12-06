@@ -38,6 +38,7 @@ class ModbusDriver final {
         void onNewTankTopTemperature(float temperatureReading, TempReading ledStatus);
         void onNewTankBottomTemperature(float temperatureReading, TempReading ledStatus);
         void onBoilerStatusChanged(float outputTemp, bool relayOn); 
+        void onBoilerTemperatures(uint16_t setpointCelsius, uint16_t outputCelsius);
         void onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests);
 
         void initializeTaskLoop();
@@ -46,5 +47,4 @@ class ModbusDriver final {
         void onSerialDataReceived();
         void syncConfigRegisters();
         uint16_t packData(float temperatureReading, TempReading ledStatus) const;
-        uint16_t packBoilerData(float outputTemp, bool relayOn) const; 
 };

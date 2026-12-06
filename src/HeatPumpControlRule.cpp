@@ -31,7 +31,7 @@ void HeatPumpControlRule::processCommand(const Command& cmd, ICommandDispatcher&
     case CMD_TOP_SENSOR_ERROR:
     case CMD_BOTTOM_SENSOR_ERROR:
         Log.warningln("[BOILER_RULE] Received sensor error notification, stopping boiler control rule to prevent damage");
-        dispatcher.disableRule(*this);
+        dispatcher.stopRule(*this, StopReason::Tripped);
         break;
     default:
         break;

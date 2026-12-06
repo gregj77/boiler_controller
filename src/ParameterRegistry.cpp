@@ -8,29 +8,44 @@ constexpr size_t ParameterRegistry::DESCRIPTOR_COUNT;
 // ───────────────────────────────────────────────────────────────────────────
 //  Parameter table.  address = 200 + (bitpos * 8) + offset
 //  Ranges: [minValue..maxValue].  Defaults are the compiled fallbacks.
+//
+//  NOTE: the row ORDER is load-bearing — validatePairs() looks rows up by the
+//  MinTemp / LowTempBoost / Display *indices* (0,1 / 8,9 / 10..13).
 // ───────────────────────────────────────────────────────────────────────────
 const ParameterRegistry::ParameterDescriptor ParameterRegistry::DESCRIPTORS[DESCRIPTOR_COUNT] = {
     // MinTemp (bitpos 0, base 200)
-    {200, ParameterBit::MIN_TEMP,       0,   35,     35,    99, false, "MinTemp trigger"},
-    {201, ParameterBit::MIN_TEMP,       1,   45,     45,    99, false, "MinTemp target"},
+    {200, ParameterBit::MIN_TEMP,       0,   35,     10,    99, false, "MinTemp trigger"},
+    {201, ParameterBit::MIN_TEMP,       1,   45,     25,    99, false, "MinTemp target"},
     // HighProd (bitpos 1, base 208)
-    {208, ParameterBit::HIGH_PROD,      0,   58,     58,    99, false, "HighProd max temp"},
+    {208, ParameterBit::HIGH_PROD,      0,   58,     35,    99, false, "HighProd max temp"},
     {209, ParameterBit::HIGH_PROD,      1,   30,     30,   255, false, "HighProd min run time"},
     {210, ParameterBit::HIGH_PROD,      2,    5,      5,   255, false, "HighProd confirmation time"},
-    {211, ParameterBit::HIGH_PROD,      3,    3,      3,   255, false, "HighProd watchdog timeout"},
+    {211, ParameterBit::HIGH_PROD,      3,   10,      3,   255, false, "HighProd watchdog timeout"},
     {212, ParameterBit::HIGH_PROD,      4, -700, -10000, 10000, true,  "HighProd PV threshold"},
-    {213, ParameterBit::HIGH_PROD,      5, 1000,      0, 10000, false, "HighProd import limit"},
+    {213, ParameterBit::HIGH_PROD,      5, 1000, -10000, 10000, true,  "HighProd import limit"},
     // LowTempBoost (bitpos 4, base 232)
-    {232, ParameterBit::LOW_TEMP_BOOST, 0,   30,     20,    99, false, "LowTempBoost trigger"},
-    {233, ParameterBit::LOW_TEMP_BOOST, 1,   36,     20,    99, false, "LowTempBoost target"},
-    // System / Display (bitpos 5, base 240)
-    {240, ParameterBit::SYSTEM,         0,   35,     35,    99, false, "Display top cold->med"},
-    {241, ParameterBit::SYSTEM,         1,   55,     55,    99, false, "Display top med->high"},
-    {242, ParameterBit::SYSTEM,         2,   25,     25,    99, false, "Display bottom cold->med"},
-    {243, ParameterBit::SYSTEM,         3,   35,     35,    99, false, "Display bottom med->high"},
-    // BoilerControl (bitpos 15, base 320)
-    {320, ParameterBit::BOILER_CONTROL, 0,   15,     15,   255, false, "Boiler sensor timeout"},
-    {321, ParameterBit::BOILER_CONTROL, 1,   30,     30,   255, false, "Boiler efficiency timeout"},
+    {232, ParameterBit::LOW_TEMP_BOOST, 0,   30,     20,    88, false, "LowTempBoost trigger"},
+    {233, ParameterBit::LOW_TEMP_BOOST, 1,   36,     25,    89, false, "LowTempBoost target"},
+    // System / Display (bitpos 16, base 328) — system block
+    {328, ParameterBit::SYSTEM,         0,   35,     35,    99, false, "Display top cold->med"},
+    {329, ParameterBit::SYSTEM,         1,   55,     55,    99, false, "Display top med->high"},
+    {330, ParameterBit::SYSTEM,         2,   25,     25,    99, false, "Display bottom cold->med"},
+    {331, ParameterBit::SYSTEM,         3,   35,     35,    99, false, "Display bottom med->high"},
+    // BoilerControl (bitpos 6, base 248)
+    {248, ParameterBit::BOILER_CONTROL, 0,   15,     15,   255, false, "Boiler sensor timeout"},
+    {249, ParameterBit::BOILER_CONTROL, 1,   30,     30,   255, false, "Boiler efficiency timeout"},
+    {250, ParameterBit::BOILER_CONTROL, 2,   10,      0,    30, false, "Boiler heat offset"},
+    // System / sensor calibration (bitpos 16, base 328, offsets 4..5).
+    // Signed tenths of a degree: +100 = +10.0 °C, -100 = -10.0 °C.
+    // NOTE: appended at the END on purpose — the row order above is load-bearing.
+    {332, ParameterBit::SYSTEM,         4,    0,   -100,   100, true,  "Sensor top offset (0.1C)"},
+    {333, ParameterBit::SYSTEM,         5,    0,   -100,   100, true,  "Sensor bottom offset (0.1C)"},
+    // HotWaterBoost (bitpos 2, base 216).  Appended here as well, so the index of every
+    // row above stays unchanged.
+    {216, ParameterBit::HOT_WATER_BOOST, 0,  65,     25,    89, false, "HotWaterBoost target"},
+    // System / diagnostics (bitpos 16, base 328, offset 6).  Appended last, like the two
+    // rows above, so the index of every earlier row stays put.
+    {334, ParameterBit::SYSTEM,         6,    5,      0,     6, false, "System log level"},
 };
 
 namespace {
@@ -91,6 +106,17 @@ void ParameterRegistry::begin() {
 
     if (_prefs.begin(NVS_NAMESPACE, false)) {
         _nvsReady = true;
+
+        // A register-layout change invalidates every persisted override (they are
+        // keyed by register address), so drop the whole namespace once.
+        const uint16_t storedVersion = _prefs.getUShort(NVS_VERSION_KEY, 0);
+        if (storedVersion != NVS_LAYOUT_VERSION) {
+            Log.warningln("[CONFIG] Register layout changed (v%u -> v%u), discarding persisted overrides",
+                          storedVersion, NVS_LAYOUT_VERSION);
+            _prefs.clear();
+            _prefs.putUShort(NVS_VERSION_KEY, NVS_LAYOUT_VERSION);
+        }
+
         int overriddenCount = 0;
         for (size_t paramIndex = 0; paramIndex < DESCRIPTOR_COUNT; ++paramIndex) {
             char key[16];
@@ -106,14 +132,18 @@ void ParameterRegistry::begin() {
         }
         recomputeOverrideMask();
         if (overriddenCount > 0) {
-            Log.infoln("[CONFIG] Loaded %d overridden parameter(s) from NVS, override mask 0x%04X",
-                         overriddenCount, _overrideMask);
+            char maskText[11];
+            snprintf(maskText, sizeof(maskText), "0x%08lX", static_cast<unsigned long>(_overrideMask));
+            Log.infoln("[CONFIG] Loaded %d overridden parameter(s) from NVS, override mask %s",
+                         overriddenCount, maskText);
         } else {
             Log.infoln("[CONFIG] No NVS overrides found, using compiled defaults");
         }
     } else {
         Log.errorln("[CONFIG] Failed to open NVS namespace '%s', using compiled defaults", NVS_NAMESPACE);
     }
+
+    logEffectiveConfig();
 }
 
 bool ParameterRegistry::writeRegister(uint16_t address, uint16_t value) {
@@ -164,14 +194,23 @@ bool ParameterRegistry::writeRegister(uint16_t address, uint16_t value) {
 }
 
 uint16_t ParameterRegistry::readRegister(uint16_t address) const {
+    // Deliberately silent.  ModbusDriver::syncConfigRegisters() calls this once per
+    // descriptor — twice per Modbus transaction — from the task that has to answer the
+    // master, so logging here floods UART0 and delays the reply.  The effective
+    // configuration is dumped once at boot instead (logEffectiveConfig()).
     RegistryLock guard(_lock);
     const int paramIndex = findDescriptor(address);
-    // Log the signed 32-bit logical value so negative parameters keep their sign.
-    const int32_t signedValue = (paramIndex >= 0) ? _values[paramIndex] : 0;
-    Log.traceln("[CONFIG] Read reg %u (%s): %d",
-                address, (paramIndex >= 0) ? DESCRIPTORS[paramIndex].name : "reserved",
-                static_cast<int>(signedValue));
-    return static_cast<uint16_t>(signedValue);
+    return (paramIndex >= 0) ? static_cast<uint16_t>(_values[paramIndex]) : 0;
+}
+
+// One-shot dump of the effective configuration.  This used to be emitted from
+// readRegister(), which turned it into a per-Modbus-transaction firehose.
+// Called with the registry lock held (like recomputeOverrideMask()).
+void ParameterRegistry::logEffectiveConfig() const {
+    for (size_t paramIndex = 0; paramIndex < DESCRIPTOR_COUNT; ++paramIndex) {
+        Log.traceln("[CONFIG] Effective reg %u (%s): %d", DESCRIPTORS[paramIndex].address,
+                    DESCRIPTORS[paramIndex].name, static_cast<int>(_values[paramIndex]));
+    }
 }
 
 bool ParameterRegistry::validatePairs(int paramIndex, int32_t prospectiveValue) const {
@@ -199,7 +238,7 @@ bool ParameterRegistry::validatePairs(int paramIndex, int32_t prospectiveValue) 
     return true;
 }
 
-uint16_t ParameterRegistry::getOverrideMask() const {
+uint32_t ParameterRegistry::getOverrideMask() const {
     RegistryLock guard(_lock);
     return _overrideMask;
 }
@@ -209,12 +248,12 @@ uint16_t ParameterRegistry::getLastWriteStatus() const {
     return _lastWriteStatus;
 }
 
-void ParameterRegistry::clearOverrides(uint16_t ruleMask) {
+void ParameterRegistry::clearOverrides(uint32_t ruleMask) {
     RegistryLock guard(_lock);
 
-    uint16_t clearedBits = 0;
+    uint32_t clearedBits = 0;
     for (size_t paramIndex = 0; paramIndex < DESCRIPTOR_COUNT; ++paramIndex) {
-        const uint16_t bit = static_cast<uint16_t>(1u << DESCRIPTORS[paramIndex].bitpos);
+        const uint32_t bit = (1u << DESCRIPTORS[paramIndex].bitpos);
         if ((ruleMask & bit) != 0 && _overridden[paramIndex]) {
             _values[paramIndex] = DESCRIPTORS[paramIndex].defaultValue;
             _overridden[paramIndex] = false;
@@ -224,10 +263,13 @@ void ParameterRegistry::clearOverrides(uint16_t ruleMask) {
     }
     recomputeOverrideMask();
 
+    char maskText[11];
+    snprintf(maskText, sizeof(maskText), "0x%08lX", static_cast<unsigned long>(ruleMask));
+
     if (clearedBits != 0) {
-        Log.noticeln("[CONFIG] Cleared overrides for mask 0x%04X -> restored defaults", ruleMask);
+        Log.noticeln("[CONFIG] Cleared overrides for mask %s -> restored defaults", maskText);
     } else {
-        Log.verboseln("[CONFIG] Clear overrides mask 0x%04X: no overrides present", ruleMask);
+        Log.verboseln("[CONFIG] Clear overrides mask %s: no overrides present", maskText);
     }
     setStatus(true);
 }
@@ -242,10 +284,10 @@ int ParameterRegistry::findDescriptor(uint16_t address) const {
 }
 
 void ParameterRegistry::recomputeOverrideMask() {
-    uint16_t mask = 0;
+    uint32_t mask = 0;
     for (size_t paramIndex = 0; paramIndex < DESCRIPTOR_COUNT; ++paramIndex) {
         if (_overridden[paramIndex]) {
-            mask |= static_cast<uint16_t>(1u << DESCRIPTORS[paramIndex].bitpos);
+            mask |= (1u << DESCRIPTORS[paramIndex].bitpos);
         }
     }
     _overrideMask = mask;
@@ -276,23 +318,27 @@ void ParameterRegistry::setStatus(bool accepted) {
 // ───────────────────────────────────────────────────────────────────────────
 //  Typed accessors.  Each returns an immutable snapshot taken under the lock,
 //  so callers never hold a reference into mutable registry state.
+//
+//  None of these logs per call: they are called from the rules' own processing
+//  paths (timers, sensor notifications) up to several times per second, which
+//  would flood the console at the default TRACE level.  The effective values are
+//  dumped once at boot by logEffectiveConfig() instead.
 // ───────────────────────────────────────────────────────────────────────────
 
 template<>
-MinTempParams ParameterRegistry::getConfig<MinTempParams>(uint16_t ruleId) const {
+MinTempParams ParameterRegistry::getConfig<MinTempParams>(uint32_t ruleId) const {
     MinTempParams cfg;
     {
         RegistryLock guard(_lock);
         cfg.triggerTemp = static_cast<uint8_t>(_values[0]);
         cfg.targetTemp  = static_cast<uint8_t>(_values[1]);
     }
-    Log.traceln("[CONFIG] getConfig<MinTempParams>(rule=%u): trigger=%u, target=%u",
-                ruleId, cfg.triggerTemp, cfg.targetTemp);
+    (void)ruleId;
     return cfg;
 }
 
 template<>
-HighProdParams ParameterRegistry::getConfig<HighProdParams>(uint16_t ruleId) const {
+HighProdParams ParameterRegistry::getConfig<HighProdParams>(uint32_t ruleId) const {
     HighProdParams cfg;
     {
         RegistryLock guard(_lock);
@@ -301,29 +347,26 @@ HighProdParams ParameterRegistry::getConfig<HighProdParams>(uint16_t ruleId) con
         cfg.confirmTime  = static_cast<uint8_t>(_values[4]);
         cfg.watchdogTime = static_cast<uint8_t>(_values[5]);
         cfg.pvThreshold  = static_cast<int16_t>(_values[6]);
-        cfg.importLimit  = static_cast<uint16_t>(_values[7]);
+        cfg.importLimit  = static_cast<int16_t>(_values[7]);
     }
-    Log.traceln("[CONFIG] getConfig<HighProdParams>(rule=%u): maxTemp=%u, minRun=%u, confirm=%u, watchdog=%u, pv=%d, import=%u",
-                ruleId, cfg.maxTemp, cfg.minRunTime, cfg.confirmTime, cfg.watchdogTime,
-                static_cast<int>(cfg.pvThreshold), cfg.importLimit);
+    (void)ruleId;
     return cfg;
 }
 
 template<>
-LowTempBoostParams ParameterRegistry::getConfig<LowTempBoostParams>(uint16_t ruleId) const {
+LowTempBoostParams ParameterRegistry::getConfig<LowTempBoostParams>(uint32_t ruleId) const {
     LowTempBoostParams cfg;
     {
         RegistryLock guard(_lock);
         cfg.triggerTemp = static_cast<uint8_t>(_values[8]);
         cfg.targetTemp  = static_cast<uint8_t>(_values[9]);
     }
-    Log.traceln("[CONFIG] getConfig<LowTempBoostParams>(rule=%u): trigger=%u, target=%u",
-                ruleId, cfg.triggerTemp, cfg.targetTemp);
+    (void)ruleId;
     return cfg;
 }
 
 template<>
-DisplayParams ParameterRegistry::getConfig<DisplayParams>(uint16_t ruleId) const {
+DisplayParams ParameterRegistry::getConfig<DisplayParams>(uint32_t ruleId) const {
     DisplayParams cfg;
     {
         RegistryLock guard(_lock);
@@ -332,20 +375,57 @@ DisplayParams ParameterRegistry::getConfig<DisplayParams>(uint16_t ruleId) const
         cfg.botLowMed  = static_cast<uint8_t>(_values[12]);
         cfg.botMedHigh = static_cast<uint8_t>(_values[13]);
     }
-    Log.traceln("[CONFIG] getConfig<DisplayParams>(rule=%u): top=%u/%u, bottom=%u/%u",
-                ruleId, cfg.topLowMed, cfg.topMedHigh, cfg.botLowMed, cfg.botMedHigh);
+    (void)ruleId;
     return cfg;
 }
 
 template<>
-BoilerControlParams ParameterRegistry::getConfig<BoilerControlParams>(uint16_t ruleId) const {
+BoilerControlParams ParameterRegistry::getConfig<BoilerControlParams>(uint32_t ruleId) const {
     BoilerControlParams cfg;
     {
         RegistryLock guard(_lock);
         cfg.sensorTimeout     = static_cast<uint8_t>(_values[14]);
         cfg.efficiencyTimeout = static_cast<uint8_t>(_values[15]);
+        cfg.heatOffset        = static_cast<uint8_t>(_values[16]);
     }
-    Log.traceln("[CONFIG] getConfig<BoilerControlParams>(rule=%u): sensorTimeout=%u, efficiencyTimeout=%u",
-                ruleId, cfg.sensorTimeout, cfg.efficiencyTimeout);
+    (void)ruleId;
+    return cfg;
+}
+
+template<>
+SensorCalibParams ParameterRegistry::getConfig<SensorCalibParams>(uint32_t ruleId) const {
+    SensorCalibParams cfg;
+    {
+        RegistryLock guard(_lock);
+        cfg.topOffsetTenths    = static_cast<int16_t>(_values[17]);
+        cfg.bottomOffsetTenths = static_cast<int16_t>(_values[18]);
+    }
+    // No trace log: this accessor is polled by TemperatureSensor::checkReading() once per
+    // sample and per probe, so a per-call log would flood the console.
+    (void)ruleId;
+    return cfg;
+}
+
+template<>
+HotWaterBoostParams ParameterRegistry::getConfig<HotWaterBoostParams>(uint32_t ruleId) const {
+    HotWaterBoostParams cfg;
+    {
+        RegistryLock guard(_lock);
+        cfg.targetTemp = static_cast<uint8_t>(_values[19]);
+    }
+    (void)ruleId;
+    return cfg;
+}
+
+template<>
+SystemParams ParameterRegistry::getConfig<SystemParams>(uint32_t ruleId) const {
+    // No trace log here on purpose: this accessor is polled once a second by
+    // Application::applyConfiguredLogLevel() and would otherwise spam the console.
+    (void)ruleId;
+    SystemParams cfg;
+    {
+        RegistryLock guard(_lock);
+        cfg.logLevel = static_cast<uint8_t>(_values[20]);
+    }
     return cfg;
 }

@@ -1,10 +1,16 @@
+#pragma once
+
 #include "IRule.h"
 
 class ICommandDispatcher;
+class ParameterRegistry;
 
 class HotWaterBoostRule final : public IRule {
+    private:
+        const ParameterRegistry& _registry;
+
     public:
-        explicit HotWaterBoostRule() noexcept;
+        explicit HotWaterBoostRule(const ParameterRegistry& registry) noexcept;
 
         HotWaterBoostRule(HotWaterBoostRule&&) = delete;
         HotWaterBoostRule& operator=(const HotWaterBoostRule&) = delete;

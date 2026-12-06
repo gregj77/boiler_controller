@@ -10,8 +10,13 @@ class ICommandDispatcher;
 
 class BoilerControlRule final : public IRule {
     private:
-        static constexpr float IDLE_TEMP = static_cast<float>(CommandID::CMD_BOILER_OFF);
-        static constexpr float RAMP_STEP = 0.2f;            // 0.2°C per second
+        static constexpr float IDLE_TEMP = static_cast<float>(InternalCommandID::CMD_BOILER_OFF);
+
+        // While a heat demand is active the boiler's emulated NTC sensor is driven to
+        // (top-probe reading - heat offset), so the boiler always sees a deficit and keeps
+        // firing (modulating with the tank temperature). The offset is the configurable
+        // BoilerControl parameter (register 250, default 10 °C). With no demand the sensor
+        // is driven to IDLE_TEMP (off).
 
         BoilerController& _boilerController;
         const ParameterRegistry& _registry;
@@ -32,8 +37,20 @@ class BoilerControlRule final : public IRule {
         float _lastMeasuredTemp;
         float _tempAtStartOfHeating;
 
+        // Progress value published together with the idle snapshot when the rule stops:
+        // 0 = normal stop (cancel / disable / completed), negative = safety stop, which the
+        // engine turns into the 0xFFFF "safety" code (CMD_BOILER_PROGRESS).
+        int _stopProgressCode;
+
+        // True once a valid top-probe reading has arrived.  Until then the emulated boiler sensor
+        // is held at the idle sentinel instead of `0 °C − heat offset`, which would otherwise ask
+        // the boiler for maximum heat for the first seconds after a boot or a re-trigger.
+        bool _hasSensorData;
+
         void calculateTarget();
-        void stop(const char* reason);
+        void stop(ICommandDispatcher& dispatcher, const char* reason);
+
+        bool hasHeatDemand() const { return !_activeRequests.empty(); }
 
     public:
         explicit BoilerControlRule(BoilerController& boilerController, const ParameterRegistry& registry) noexcept;
@@ -44,7 +61,7 @@ class BoilerControlRule final : public IRule {
         BoilerControlRule& operator=(BoilerControlRule&&) = delete;
 
         const char* getName() const override { return "BoilerControl"; }
-        uint16_t getId() const override { return 1 << 15; }
+        uint16_t getId() const override { return 1 << 6; }
 
         void onInit (ICommandDispatcher& dispatcher) override;
         void processCommand(const Command& cmd, ICommandDispatcher& dispatcher) override;

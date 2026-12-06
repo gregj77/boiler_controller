@@ -3,6 +3,8 @@
 #include <functional>
 #include <Arduino.h>
 
+class ParameterRegistry;
+
 class TemperatureSensor final {
     public:
         using TemperatureReadingCallback = std::function<void(float)>;
@@ -36,21 +38,30 @@ class TemperatureSensor final {
         static constexpr float ALPHA = 0.2f;
         static constexpr int READ_INTERVAL_MILLIS = 1000;
         static constexpr float CHANGE_DELTA = 0.5f;
+        // Consecutive invalid samples required before a probe is declared faulty.  One bad sample is
+        // ADC noise; reporting it immediately would latch the boiler / heat-pump rules as `Tripped`
+        // (and that latch survives reboots), so five consecutive failures are required.  While the
+        // fault persists an error is reported once per five samples (the Modbus status keeps showing
+        // `Error` in between, because an ignored sample never rewrites it).
+        static constexpr uint8_t INVALID_SAMPLES_BEFORE_ERROR = 5;
 
         const uint8_t _srcPin;
         const char* _name;
+        const ParameterRegistry& _registry;
+        const bool _isTopTank;
         float _currentTemperature = 0;
         float _lastReportedTemperature = 0;
         float _resistance = 0;
         bool _firstReading = true;
+        uint8_t _invalidCount = 0;
         TemperatureReadingCallback _onTempChanged;
 
-        explicit TemperatureSensor(uint8_t srcPin, const char* name = "", TemperatureReadingCallback cb = nullptr) noexcept;
+        explicit TemperatureSensor(uint8_t srcPin, const char* name, bool isTopTank, const ParameterRegistry& registry, TemperatureReadingCallback cb) noexcept;
 
     public:
 
-        static TemperatureSensor createTopTankSensor(TemperatureReadingCallback sensorCallback) noexcept;
-        static TemperatureSensor createBottomTankSensor(TemperatureReadingCallback sensorCallback) noexcept;
+        static TemperatureSensor createTopTankSensor(const ParameterRegistry& registry, TemperatureReadingCallback sensorCallback) noexcept;
+        static TemperatureSensor createBottomTankSensor(const ParameterRegistry& registry, TemperatureReadingCallback sensorCallback) noexcept;
 
         TemperatureSensor(TemperatureSensor&& other) noexcept;
         TemperatureSensor() = delete;

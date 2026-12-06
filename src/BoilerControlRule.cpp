@@ -10,7 +10,9 @@
 
 BoilerControlRule::BoilerControlRule(BoilerController& boilerController, const ParameterRegistry& registry) noexcept
 : _boilerController(boilerController)
-, _registry(registry) { 
+, _registry(registry)
+, _stopProgressCode(0)
+, _hasSensorData(false) { 
     _activeRequests.reserve(8);
 }
 
@@ -24,6 +26,8 @@ void BoilerControlRule::onInit(ICommandDispatcher& dispatcher) {
     _tempAtStartOfHeating = 0.0f;
     _lastSensorUpdate = 0;
     _heatingStartTime = 0;
+    _stopProgressCode = 0;
+    _hasSensorData = false;
 
     Log.noticeln("[BOILER_CTRL_RULE] Initialized, boiler set to idle temperature of %F °C", IDLE_TEMP);
 }
@@ -32,13 +36,15 @@ void BoilerControlRule::processCommand(const Command& cmd, ICommandDispatcher& d
     
     if (cmd.id == CMD_BOTTOM_SENSOR_ERROR || cmd.id == CMD_TOP_SENSOR_ERROR) {
         Log.warningln("[BOILER_CTRL_RULE] Received sensor error notification, stopping boiler control rule to prevent damage");
-        dispatcher.disableRule(*this);
+        _stopProgressCode = -1;         // safety stop -> 0xFFFF in the progress register
+        dispatcher.stopRule(*this, StopReason::Tripped);
         return;
     }
 
     if (cmd.id == CMD_NOTIFY_TEMP_TOP) {
         _lastMeasuredTemp = cmd.data / 100.0f;
         _lastSensorUpdate = millis();
+        _hasSensorData = true;
         return;
     }
 
@@ -70,37 +76,56 @@ void BoilerControlRule::onTimer(ICommandDispatcher& dispatcher) {
     const uint32_t sensorTimeoutMs     = static_cast<uint32_t>(cfg.sensorTimeout) * 60UL * 1000UL;
     const uint32_t efficiencyTimeoutMs = static_cast<uint32_t>(cfg.efficiencyTimeout) * 60UL * 1000UL;
 
-    if (std::abs(_currentOutputTemperature - _targetTemperature) > 0.05f) {
-        if (_currentOutputTemperature < _targetTemperature) {
-            _currentOutputTemperature = std::min(_targetTemperature, _currentOutputTemperature + RAMP_STEP);
-        } else {
-            _currentOutputTemperature = std::max(_targetTemperature, _currentOutputTemperature - RAMP_STEP);
-        }
-        _boilerController.setOutputTemperature(_currentOutputTemperature);
+    // While at least one rule requests boiler heat, feed the boiler an emulated
+    // sensor value `heatOffset` °C colder than the real top-probe reading, so the
+    // boiler always sees a deficit and keeps firing (it modulates with the tank
+    // temperature). With no active request the boiler is driven to idle (off).
+    // Emulate only once a real top-probe reading exists: before the first CMD_NOTIFY_TEMP_TOP the
+    // stored temperature is still 0 °C, so `0 °C − heat offset` would ask the boiler for maximum
+    // heat (pot step 0) for the first seconds after a boot or a re-trigger.  Hold the idle
+    // sentinel instead, which the boiler reads as "already hot, no demand".
+    const float heatOffset = static_cast<float>(cfg.heatOffset);
+    const float emulatedOutputTemp = (hasHeatDemand() && _hasSensorData)
+                                   ? (_lastMeasuredTemp - heatOffset)
+                                   : IDLE_TEMP;
 
+    if (std::abs(emulatedOutputTemp - _currentOutputTemperature) > 0.05f) {
+        _currentOutputTemperature = emulatedOutputTemp;
+        _boilerController.setOutputTemperature(_currentOutputTemperature);
     }
 
     int progress = utils::calculateProgress(_lastMeasuredTemp, _targetTemperature, _tempAtStartOfHeating);
 
     if (_targetTemperature < IDLE_TEMP) { 
-        // no sensor data
+        // No sensor data: stop for safety instead of silently going quiet — the rule state must
+        // show the fault (latched `Tripped`) so a supervisor sees why the boiler went idle.
         if (now - _lastSensorUpdate > sensorTimeoutMs) {
-            stop("Sensor communication timeout!");
-            progress = -1;
+            _stopProgressCode = -1;
+            dispatcher.stopRule(*this, StopReason::Tripped);    // onStop() publishes the idle snapshot
+            return;
         } 
-         // no heating progress
-        if (now - _heatingStartTime > efficiencyTimeoutMs) {
-            if (_lastMeasuredTemp - _tempAtStartOfHeating < 1.5f) {
-                stop("Boiler efficiency fault - temperature not rising!");
-                progress = -2;
-            }
+         // no heating progress (temperature not rising)
+        if (now - _heatingStartTime > efficiencyTimeoutMs
+            && (_lastMeasuredTemp - _tempAtStartOfHeating) < 1.5f) {
+            _stopProgressCode = -2;
+            dispatcher.stopRule(*this, StopReason::Tripped);
+            return;
         }
     }    
+
+    // Expose the aggregated setpoint and the emulated output temperature fed to the
+    // boiler (both rounded to whole °C) so the Modbus status can report them.
+    const int32_t setpointC = (_targetTemperature > 0.0f)
+                            ? static_cast<int32_t>(_targetTemperature + 0.5f) : 0;
+    const int32_t outputC   = (_currentOutputTemperature > 0.0f)
+                            ? static_cast<int32_t>(_currentOutputTemperature + 0.5f) : 0;
+    dispatcher.dispatchCommand({CMD_BOILER_SETPOINT, setpointC});
+    dispatcher.dispatchCommand({CMD_BOILER_OUTPUT, outputC});
     dispatcher.dispatchCommand({CMD_BOILER_PROGRESS, progress});
 }
 
 void BoilerControlRule::onStop(ICommandDispatcher& dispatcher) {
-    stop("Rule stopped");
+    stop(dispatcher, "Rule stopped");
 }
 
 void BoilerControlRule::calculateTarget() {
@@ -109,14 +134,15 @@ void BoilerControlRule::calculateTarget() {
     if (_activeRequests.empty()) {
         _targetTemperature = IDLE_TEMP;
     } else {
-        // Znajdź najniższe ID (czyli najwyższą temperaturę)
-        float minTemperature = IDLE_TEMP;
-        for (const auto& req : _activeRequests) {
-            if (req.temperature < minTemperature) {
-                minTemperature = req.temperature;
-            }
-        }
-        _targetTemperature = minTemperature;
+        // Aggregate to the *hottest* demand. Every colder requester is satisfied
+        // on the way up, so the boiler heats until the highest requested
+        // temperature is reached; each rule releases its own request when done.
+        const auto hottest = std::max_element(
+            _activeRequests.begin(), _activeRequests.end(),
+            [](const BoilerTempRequest& a, const BoilerTempRequest& b) {
+                return a.temperature < b.temperature;
+            });
+        _targetTemperature = static_cast<float>(hottest->temperature);
     }
 
     if (oldTarget >= IDLE_TEMP - 0.1f && _targetTemperature < IDLE_TEMP) {
@@ -126,7 +152,7 @@ void BoilerControlRule::calculateTarget() {
     }    
 }
 
-void BoilerControlRule::stop(const char* reason) {
+void BoilerControlRule::stop(ICommandDispatcher& dispatcher, const char* reason) {
     Log.noticeln("[BOILER_CTRL_RULE] boiler control rule stop: %s", reason);
     _activeRequests.clear();
     _targetTemperature = IDLE_TEMP;
@@ -134,4 +160,12 @@ void BoilerControlRule::stop(const char* reason) {
     _lastMeasuredTemp = 0.0f;
     _tempAtStartOfHeating = 0.0f;
     _boilerController.setOutputTemperature(IDLE_TEMP);
+
+    // Publish the idle snapshot, so the status registers cannot keep values from a cycle that is
+    // already over: with no demand both the setpoint and the temperature given to the boiler read
+    // the 90 °C off sentinel, and progress becomes 0 (0xFFFF after a safety stop).
+    dispatcher.dispatchCommand({CMD_BOILER_SETPOINT, static_cast<int32_t>(IDLE_TEMP)});
+    dispatcher.dispatchCommand({CMD_BOILER_OUTPUT, static_cast<int32_t>(IDLE_TEMP)});
+    dispatcher.dispatchCommand({CMD_BOILER_PROGRESS, _stopProgressCode});
+    _stopProgressCode = 0;
 }

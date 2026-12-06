@@ -1,17 +1,18 @@
 #include <Arduino.h>
 #include <ArduinoLog.h>
 #include "TemperatureSensor.h"
+#include "ParameterRegistry.h"
 
 #define NTC_TANK_BOTTOM_PIN 4
 #define NTC_TANK_UP_PIN 5
 
 
-TemperatureSensor TemperatureSensor::createTopTankSensor(TemperatureReadingCallback sensorCallback) noexcept {
-    return TemperatureSensor(NTC_TANK_UP_PIN, "top", std::move(sensorCallback));
+TemperatureSensor TemperatureSensor::createTopTankSensor(const ParameterRegistry& registry, TemperatureReadingCallback sensorCallback) noexcept {
+    return TemperatureSensor(NTC_TANK_UP_PIN, "top", true, registry, std::move(sensorCallback));
 }
 
-TemperatureSensor TemperatureSensor::createBottomTankSensor(TemperatureReadingCallback sensorCallback) noexcept {
-    return TemperatureSensor(NTC_TANK_BOTTOM_PIN, "bottom", std::move(sensorCallback));
+TemperatureSensor TemperatureSensor::createBottomTankSensor(const ParameterRegistry& registry, TemperatureReadingCallback sensorCallback) noexcept {
+    return TemperatureSensor(NTC_TANK_BOTTOM_PIN, "bottom", false, registry, std::move(sensorCallback));
 }
 
 TemperatureSensor::Sensors::Sensors(std::initializer_list<TemperatureSensor> sensors) noexcept {
@@ -21,15 +22,19 @@ TemperatureSensor::Sensors::Sensors(std::initializer_list<TemperatureSensor> sen
     }
 }
 
-TemperatureSensor::TemperatureSensor(uint8_t srcPin, const char* name, TemperatureReadingCallback callback) noexcept
+TemperatureSensor::TemperatureSensor(uint8_t srcPin, const char* name, bool isTopTank, const ParameterRegistry& registry, TemperatureReadingCallback callback) noexcept
 : _srcPin(srcPin)
 , _name(name)
+, _registry(registry)
+, _isTopTank(isTopTank)
 , _onTempChanged(std::move(callback)) {
 }
 
 TemperatureSensor::TemperatureSensor(TemperatureSensor&& other) noexcept 
 : _srcPin(other._srcPin)
 , _name(std::move(other._name))
+, _registry(other._registry)
+, _isTopTank(other._isTopTank)
 , _onTempChanged(std::move(other._onTempChanged)) { 
 
     this->_currentTemperature = other._currentTemperature;
@@ -81,7 +86,21 @@ void TemperatureSensor::checkReading(bool notifyOutput) {
     float mv = analogReadMilliVolts(_srcPin);
     
     if (mv <= 0 || mv >= MAX_REF_VOLTAGE) {
-        Log.warningln("[TEMP] sensor=%s invalid reading: %F mV", _name, mv);
+        // Debounce: one bad sample is ADC noise, not a dead probe.  Only after
+        // INVALID_SAMPLES_BEFORE_ERROR consecutive failures is the error reported, so a single glitch
+        // can no longer latch the boiler / heat-pump rules as `Tripped` (a latch that survives reboots
+        // and, without a Modbus master, leaves the heating off for good).
+        if (_invalidCount < INVALID_SAMPLES_BEFORE_ERROR) {
+            ++_invalidCount;
+            if (_invalidCount < INVALID_SAMPLES_BEFORE_ERROR) {
+                Log.traceln("[TEMP] sensor=%s invalid sample %d/%d (ignored): %F mV",
+                              _name, _invalidCount, INVALID_SAMPLES_BEFORE_ERROR, mv);
+                return;
+            }
+        }
+        Log.warningln("[TEMP] sensor=%s invalid reading (%F mV) for %d samples, reporting error",
+                      _name, mv, INVALID_SAMPLES_BEFORE_ERROR);
+        _invalidCount = 0;      // start a new window: the status stays "Error" until a valid sample
         if (_onTempChanged) {
             _onTempChanged(NAN);
         }
@@ -98,14 +117,37 @@ void TemperatureSensor::checkReading(bool notifyOutput) {
     
     float currentReading = (steinhart - 273.15);
 
+    // Sensor-calibration offset from the system config block (signed tenths of a
+    // degree).  Applied *before* the plausibility check on purpose: a calibrated
+    // value that leaves the supported range is then reported as an error instead
+    // of leaking into the Modbus registers as a wrapped uint16_t.
+    const SensorCalibParams calib = _registry.getConfig<SensorCalibParams>(ParameterBit::SYSTEM_RULE_ID);
+    const int16_t offsetTenths = _isTopTank ? calib.topOffsetTenths : calib.bottomOffsetTenths;
+    if (offsetTenths != 0) {
+        currentReading += static_cast<float>(offsetTenths) / 10.0f;
+    }
+
     if (currentReading <= 0.0f || currentReading >= 95.0f) {
-        Log.errorln("[TEMP] SENSOR RANGE EXCEEDED: %s reading %F °C", _name, currentReading);
+        if (_invalidCount < INVALID_SAMPLES_BEFORE_ERROR) {
+            ++_invalidCount;
+            if (_invalidCount < INVALID_SAMPLES_BEFORE_ERROR) {
+                Log.traceln("[TEMP] sensor=%s reading %F °C out of range, sample %d/%d (ignored)",
+                              _name, currentReading, _invalidCount, INVALID_SAMPLES_BEFORE_ERROR);
+                return;
+            }
+        }
+        Log.errorln("[TEMP] SENSOR RANGE EXCEEDED: %s reading %F °C for %d samples",
+                    _name, currentReading, INVALID_SAMPLES_BEFORE_ERROR);
+        _invalidCount = 0;      // start a new window: the status stays "Error" until a valid sample
         if (_onTempChanged) {
             _onTempChanged(NAN); 
         }
         _firstReading = true;
         return;
     }
+
+    // A valid temperature means the probe is alive again.
+    _invalidCount = 0;
 
     bool shouldNotify = false;
 
