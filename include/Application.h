@@ -1,10 +1,12 @@
 #pragma once
 #include "RuleEngine.h"
-#include "ModbusDriver.h"
+#include "SerialProtocolManager.h"
 #include "BoilerController.h"
 #include "TemperatureDisplay.h"
 #include "TemperatureSensor.h"
 #include "ParameterRegistry.h"
+#include "NetworkConfig.h"
+#include "NetworkManager.h"
 #include <Arduino.h>
 #include <memory>
 
@@ -12,7 +14,12 @@ class Application final {
 private:
     ParameterRegistry _parameterRegistry;
     RuleEngine _ruleEngine;
-    ModbusDriver _commDriver;
+
+    // WiFi credentials, the WiFi link, and the serial strategy manager (which owns
+    // the RS485 UART, both protocols and the transport-mode policy).
+    NetworkConfig _networkConfig;
+    NetworkManager _networkManager;
+    SerialProtocolManager _serialManager;
 
     BoilerController _boilerController;    
     TemperatureDisplay _topDisplay;

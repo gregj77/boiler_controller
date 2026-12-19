@@ -31,6 +31,24 @@ void BoilerController::setOutputTemperature(float temperature) {
     }
 }
 
+void BoilerController::setOutputStep(uint8_t step) {
+    // Direct wiper write for the debug override: the caller already speaks the raw
+    // 0..255 step, so no temperature mapping happens here.
+    _digitalOutputValue = step;
+
+    digitalWrite(CS_PIN, LOW);
+    SPI.transfer(0x11);      // command: 0x11 - write data to channel 0
+    SPI.transfer(step);
+    digitalWrite(CS_PIN, HIGH);
+
+    Log.traceln("[BOILER_CTRL] Set raw pot step: %d (debug override)", step);
+
+    // Notify callback if set
+    if (_onStatusChanged) {
+        _onStatusChanged(_currentTemp, _relayEnabled);
+    }
+}
+
 void BoilerController::toggleHeatPump(bool enable) {
     _relayEnabled = enable;
     digitalWrite(RELAY_PIN, enable ? LOW : HIGH);

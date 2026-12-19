@@ -72,7 +72,7 @@ private:
     static constexpr const char* NVS_STOPPED_KEY = "stopped";
     // Bumped whenever the rule-ID bit layout changes, so stale persisted masks
     // (which encode rule bit positions) are discarded instead of misapplied.
-    static constexpr uint16_t NVS_LAYOUT_VERSION = 2;
+    static constexpr uint16_t NVS_LAYOUT_VERSION = 3;
     static constexpr const char* NVS_VERSION_KEY = "ver";
 
     void onCheckTimers();

@@ -6,6 +6,7 @@
 #include "HeatPumpControlRule.h"
 #include "HotWaterBoostRule.h"
 #include "LowTemperatureBoostRule.h"
+#include "DebugRule.h"
 
 #include <Arduino.h>
 #include <ArduinoLog.h>
@@ -15,7 +16,9 @@
 
 Application::Application() noexcept: 
         _ruleEngine(_parameterRegistry),
-        _commDriver(SLAVE_ID, _ruleEngine, _parameterRegistry),
+        _networkManager(_networkConfig),
+        _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _networkConfig,
+                       [this]() { return _networkManager.status(); }),
         _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
         _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
         _boilerController([this](float temperature, bool relay) { 
@@ -37,6 +40,10 @@ Application::Application() noexcept:
     _ruleEngine.registerRule(std::unique_ptr<LowTemperatureBoostRule>(new LowTemperatureBoostRule(_parameterRegistry)), true);
     _ruleEngine.registerRule(std::unique_ptr<HeatPumpControlRule>(new HeatPumpControlRule(_boilerController)), true);
     _ruleEngine.registerRule(std::unique_ptr<BoilerControlRule>(new BoilerControlRule(_boilerController, _parameterRegistry)), true);
+    // Debug override: registered last and OFF by default.  It is brought in alone by
+    // CMD_DEBUG_OVERRIDE (the engine disables every other rule first), so it is not
+    // part of the compiled default policy (0x0073).
+    _ruleEngine.registerRule(std::unique_ptr<DebugRule>(new DebugRule(_boilerController, _parameterRegistry)), false);
 
 
     Log.noticeln("[APP] Application instance created");
@@ -45,8 +52,10 @@ Application::Application() noexcept:
 void Application::setup() {
         Log.noticeln("[APP] Starting sensor setup....");
         _parameterRegistry.begin();
+        _networkConfig.begin();
+        _networkManager.begin();
         applyConfiguredLogLevel();
-        _commDriver.initializeTaskLoop();
+        _serialManager.begin();
         _sensors.setup();
         _ruleEngine.init();
         _boilerController.toggleHeatPump(false);
@@ -56,19 +65,19 @@ void Application::setup() {
 
 
 void Application::handleBoilerStatusChange(float outputTemp, bool relayOn) {
-    _commDriver.onBoilerStatusChanged(outputTemp, relayOn);
+    _serialManager.modbusProtocol().onBoilerStatusChanged(outputTemp, relayOn);
 }
 
 void Application::handleTopTemp(float measuredTemperature) {
     if (isnan(measuredTemperature)) {
         Log.warningln("[APP] Received NaN temperature reading for top sensor");
         _topDisplay.onMeasureError();
-        _commDriver.onNewTankTopTemperature(0, TempReading::Error);
+        _serialManager.modbusProtocol().onNewTankTopTemperature(0, TempReading::Error);
         _ruleEngine.dispatchCommand({CMD_TOP_SENSOR_ERROR, 0});
         return;
     } else {
         auto reading = _topDisplay.onNewTemperatureReading(measuredTemperature);
-        _commDriver.onNewTankTopTemperature(measuredTemperature, reading);
+        _serialManager.modbusProtocol().onNewTankTopTemperature(measuredTemperature, reading);
         _ruleEngine.dispatchCommand({CMD_NOTIFY_TEMP_TOP, static_cast<int32_t>(measuredTemperature * 100)});
     }
 }
@@ -77,12 +86,12 @@ void Application::handleBottomTemp(float measuredTemperature) {
     if (isnan(measuredTemperature)) {
         Log.warningln("[APP] Received NaN temperature reading for bottom sensor");
         _bottomDisplay.onMeasureError();
-        _commDriver.onNewTankBottomTemperature(0, TempReading::Error);
+        _serialManager.modbusProtocol().onNewTankBottomTemperature(0, TempReading::Error);
         _ruleEngine.dispatchCommand({CMD_BOTTOM_SENSOR_ERROR, 0});
         return;
     } else {
         auto reading = _bottomDisplay.onNewTemperatureReading(measuredTemperature);
-        _commDriver.onNewTankBottomTemperature(measuredTemperature, reading);
+        _serialManager.modbusProtocol().onNewTankBottomTemperature(measuredTemperature, reading);
         _ruleEngine.dispatchCommand({CMD_NOTIFY_TEMP_BOTTOM, static_cast<int32_t>(measuredTemperature * 100)});
     }
 }
@@ -111,8 +120,8 @@ void Application::processLoop() {
         _sensors.requireSensorUpdate();
     }
 
-    _commDriver.onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
-    _commDriver.onBoilerTemperatures(_ruleEngine.getBoilerSetpoint(), _ruleEngine.getBoilerOutputTemp());
+    _serialManager.modbusProtocol().onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
+    _serialManager.modbusProtocol().onBoilerTemperatures(_ruleEngine.getBoilerSetpoint(), _ruleEngine.getBoilerOutputTemp());
 
     // The log level is a config parameter (register 334): re-read it once a second so a
     // write from the master takes effect without a reboot.
@@ -120,5 +129,8 @@ void Application::processLoop() {
     if (now - _lastLogLevelCheck >= 1000) {
         _lastLogLevelCheck = now;
         applyConfiguredLogLevel();
+        // The WiFi watchdog rides the same 1 Hz tick: reconnect attempts and config
+        // changes from the console are handled here.
+        _networkManager.loop();
     }
 }

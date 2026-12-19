@@ -84,10 +84,10 @@ LED thresholds (`TemperatureDisplay.cpp`):
       |                           |                                  |
       v                           v                                  v
 +-------------+         +------------------+               +------------------+
-| Temperature |         |   RuleEngine     |  Commands     |  ModbusDriver    |
-| Sensor::    |  temp   | (ICommand        |<--------------| (RS485 slave 77) |
-| Sensors     |-------->|  Dispatcher)     |-------------->|  FreeRTOS task   |
-| (FreeRTOS   | callback|                  |  dispatch      |  + data mutex    |
+| Temperature |         |   RuleEngine     |  Commands     |SerialProtocolMgr |
+| Sensor::    |  temp   | (ICommand        |<--------------| (owns UART2)     |
+| Sensors     |-------->|  Dispatcher)     |-------------->|  SerialTask      |
+| (FreeRTOS   | callback|                  |  dispatch      |  + protocols     |
 |  task,Core1)|         +------------------+               +------------------+
 +-------------+            |        ^
       |                    |        | dispatchCommand()
@@ -115,13 +115,20 @@ LED thresholds (`TemperatureDisplay.cpp`):
 | `RuleSetup.h` | `RuleSetup.h` | `Command` struct, the `HostCommandID` / `InternalCommandID` command sets, `isHostCommand()`, and the `RuleState` / `StopReason` lifecycle enums. The shared vocabulary between rules. |
 | `ParameterRegistry` | `ParameterRegistry.h/.cpp` | Stores compiled default config + NVS-persisted overrides, grouped by rule. Thread-safe (internal mutex); returns typed config snapshots (`getConfig<T>()`) to rules and backs the Modbus config holding registers. |
 | `BoilerController` | `BoilerController.h/.cpp` | Sets the boiler output temperature on the MCP41010 (maps °C → NTC resistance → 0–255 pot steps) and toggles the heat-pump relay. Fires a status callback. |
-| `ModbusDriver` | `ModbusDriver.h/.cpp` | RS485/Modbus RTU slave. Owns a FreeRTOS task reading UART events, keeps the input/holding registers up to date, decodes incoming commands, and dispatches them to the `RuleEngine`. A mutex (`_dataLock`) guards register access. |
+| `SerialProtocolManager` | `SerialProtocolManager.h/.cpp` | Owns the RS485 transport, the available protocols and the switching policy: the FreeRTOS task, the transport-mode persistence (NVS namespace `transport`), applying a protocol's switch request, and the USB-console escape hatch. |
+| `SerialTransport` | `SerialTransport.h/.cpp` | RAII owner of UART2 — pins, baud, RS485 half-duplex driver-enable, driver install, event queue. Knows nothing about protocols and owns no task. |
+| `SerialProtocol` | `SerialProtocol.h` | `ISerialProtocol` (the strategy interface) plus `SerialProtocolId`. A protocol owns its own parsing and is **notified**, never fed bytes. |
+| `ModbusDriver` | `ModbusDriver.h/.cpp` | Modbus RTU slave as an `ISerialProtocol`: register map, config/command decode, register mutex. A write to register `300` is only *reported* through `pendingSwitch()`; the manager does the switching. |
+| `ConsoleProtocol` | `ConsoleProtocol.h/.cpp` | The native console as an `ISerialProtocol` — a `MODE …` line only *records* a switch request. |
+| `NetworkConfig` | `NetworkConfig.h/.cpp` | WiFi credentials (SSID / passphrase) plus an on/off flag, persisted in their own NVS namespace (`net_cfg`). Deliberately **not** Modbus registers — see §5.1. |
+| `NetworkManager` | `NetworkManager.h/.cpp`, `NetworkStatus.h` | The WiFi station: connects from `NetworkConfig`, auto-reconnects (1 Hz watchdog + `setAutoReconnect`), publishes mDNS `watertank.local`, and reports the live link state to the console. |
+| `NativeConsole` | `NativeConsole.h/.cpp`, `TransportMode.h` | The line protocol itself (framing + commands). Driven by `ConsoleProtocol`; always reachable on the USB debug console (UART0), which is what makes it the escape hatch back to Modbus. |
 | Rules | `*Rule.h/.cpp` in `src/` and `include/` | Individual heating strategies (see §4). |
 
 ### Concurrency model
 
 - **Arduino `setup()`/`loop()`** run on core 1 (`ARDUINO_RUNNING_CORE=1`).
-- **`ModbusTask`** (`ModbusDriver`) — FreeRTOS task, priority 10, reads UART events and dispatches commands.
+- **`SerialTask`** (`SerialProtocolManager`) — FreeRTOS task, priority 10, **no core affinity**, 6 KB stack (larger than the old Modbus task because `WIFI SET` performs an NVS write from here). Waits for UART events, hands each one to the active protocol, polls the USB console (UART0) escape hatch, and is the only place the transport mode is switched. The event wait uses a 20 ms timeout, which is what gives the escape hatch its cadence.
 - **`TempReading`** (`TemperatureSensor::Sensors`) — FreeRTOS task pinned to core 1, priority 1, samples both probes every 1000 ms.
 - **`RuleEngine::processCommands()`** is called from `loop()`; it (a) checks rule timers and (b) dequeues exactly one command per pass (`xQueueReceive` with a 1 s timeout).
 - Cross-thread access to Modbus registers is serialised with `_dataLock` (`xSemaphoreCreateMutex`).
@@ -155,7 +162,8 @@ LED thresholds (`TemperatureDisplay.cpp`):
   | 4 | `0x0010` | `LowTemperatureBoostRule` |
   | 5 | `0x0020` | `HeatPumpControlRule` |
   | 6 | `0x0040` | `BoilerControlRule` |
-  | 7…15 | | reserved for future rules |
+  | 7 | `0x0080` | `DebugRule` (manual override) |
+  | 8…15 | | reserved for future rules |
   | 16 | `0x00010000` | System / pseudo-rule: Display thresholds + sensor calibration offsets |
 
 - Rules are registered in `Application`'s constructor with a default on/off flag.
@@ -182,6 +190,7 @@ LED thresholds (`TemperatureDisplay.cpp`):
 | `LowTemperatureBoostRule` | `16` | **ON** | boiler | Requests `targetTemp` (register `233`, default **36 °C**) when the top drops to ≤ `triggerTemp` (register `232`, default 30 °C); releases the request at ≥ `targetTemp`. |
 | `HeatPumpControlRule` | `32` | **ON** | **hardware** | Aggregates all `CMD_RELAY_CTRL_ON/OFF` requests (keyed by requesting rule ID). Runs the relay while at least one request is active. Reports the request count. |
 | `BoilerControlRule` | `64` | **ON** | **hardware** | Aggregates all `CMD_BOILER_*` temperature requests. While at least one request is active it emulates the boiler's NTC sensor the configured **heat offset** (register `250`, default **10 °C**) below the real top-probe reading, so the boiler always sees a deficit and keeps firing (the emulated value rises with the tank, throttling the boiler). With no active request the sensor is driven to idle (off). Also computes heating progress and applies safety timeouts (see below). |
+| `DebugRule` | `128` | OFF | **hardware, manual** | Bring-up / hardware-check override. Drives the MCP41010 pot to a **raw `0…255` step** (register `256`) and sets the heat-pump relay (register `257`) directly, bypassing the °C→step mapping. It is brought in **alone** by `CMD_DEBUG_OVERRIDE` (ID `5`), which disables every other rule first. On stop it releases the hardware: relay open and pot back to the idle (90 °C) position. |
 
 ### Safety behaviour in `BoilerControlRule`
 
@@ -267,6 +276,11 @@ unchanged; just re-run the rule with `CMD_TRIGGER_RULE`.
 
 The device is a **Modbus RTU slave**, address **77**, on RS485 (UART2, 9600 8N1).
 
+The RS485 port is not permanently bound to Modbus: holding register **300** switches it between
+Modbus RTU (`0`, the default) and a plain **native serial console** (`1`). The same console is
+always reachable on the USB debug console (UART0), so a wrong mode can never lock the board out.
+See [communication_interface.md](communication_interface.md) §4.10 and §7.
+
 The complete register-level contract — input registers, rule-state interpretation, commands
 (trigger / cancel / enable), every configuration parameter with its range and effect, and
 ready-to-paste frames with pre-computed CRCs — lives in
@@ -282,6 +296,58 @@ interface a PLC / SCADA programmer works from:
 | Triggering, cancelling, enabling and disabling rules | §3 |
 | Configuration: all groups, defaults, ranges and what each value drives | §4 |
 | Ready frames with CRCs, troubleshooting matrix | §5, §6 |
+| Switching the RS485 port to the native serial console (and back) | §4.10, §7 |
+
+### 5.1 Why the WiFi credentials are not Modbus registers
+
+The native console can store an SSID and a passphrase (`WIFI SET …`), and it is tempting to expose
+them as holding registers instead. They are deliberately kept out of the register map:
+
+- **Width.** A register is 16 bits, so 32 bytes of SSID is 16 registers and 63 bytes of passphrase
+  is 32 — a 48-register block read/written with FC 03 / FC 16.
+- **The registry model does not fit.** `ParameterRegistry` is a table of `int32` parameters with a
+  `[min…max]` range, pairwise validation and one NVS key per register. A string has none of those.
+- **The addressing scheme has no room.** Config addresses are `200 + bitpos * 8 + offset`, i.e. at
+  most 8 registers per group; a 48-register block would need a parallel, separately handled area.
+- **It would keep Modbus alive to configure the thing that is supposed to replace it** — and
+  circularly so: if the RS485 link is the broken part, you could not provision over it.
+
+Instead the credentials live in their own NVS namespace (`net_cfg`, keys `ssid` / `pass` /
+`enabled`) and are written over the serial console, which needs no protocol of its own beyond a
+line of ASCII.
+
+### 5.2 Getting the tank onto WiFi
+
+Over any console (USB `COM4` @ 115200, or the RS485 port while in `serial` mode):
+
+```text
+WIFI SET MyNet super-secret-pass     -> OK
+WIFI ON                              -> OK
+NET?                                 -> NET state=connected ip=192.168.1.42 rssi=-54 host=watertank.local
+```
+
+* Nothing is "applied" by the command itself — `NetworkManager::loop()` notices the change through
+  `NetworkConfig::revision()` on its **1 Hz** tick and starts the link. Allow a second.
+* `state` ∈ `disabled` / `idle` / `connecting` / `connected` / `no-ssid` / `auth-failed` / `lost` /
+  `disconnected`.
+* **The console narrates every attempt**, so you never have to guess why it failed:
+
+  ```text
+  I: [NET] Connecting to SSID 'MyNet' (passphrase set) - attempt 1, station MAC 2C:CF:67:77:96:48
+  W: [NET] Link state: SSID not found (wrong name, out of range, or 5 GHz-only AP)
+  W: [NET] Retrying (attempt 2, reason: SSID not found (wrong name, out of range, or 5 GHz-only AP))
+  I: [NET] Connected to SSID 'MyNet' (BSSID a4:2b:8c:11:22:33, RSSI -54 dBm)
+  I: [NET] Address: ip 192.168.1.42 mask 255.255.255.0, gateway 192.168.1.1, dns 192.168.1.1
+  I: [NET] mDNS responder up as watertank.local
+  ```
+
+  The reason comes straight from the driver status, so a failure says *which* failure it was:
+  `authentication failed (check the passphrase)`, `SSID not found …`, `disconnected (no reply from
+  the AP)`. Each **change** of state is logged once — the watchdog does not repeat itself every
+  tick.
+* mDNS publishes **`watertank.local`**, so the panel is reachable by name.
+* **Today the link only makes the device reachable** (ping/mDNS). It serves no HTTP yet — the REST
+  API is the next step.
 
 ---
 
@@ -329,8 +395,8 @@ written by a different layout — there is no migration path:
 
 | Namespace | Revision key | Current | Holds |
 | :--- | :--- | :--- | :--- |
-| `boiler_rules` | `ver` | `2` | enabled / completed / tripped / stopped rule masks |
-| `boiler_cfg` | `cfgver` | `3` | one key per config register (`v<address>`) |
+| `boiler_rules` | `ver` | `3` | enabled / completed / tripped / stopped rule masks |
+| `boiler_cfg` | `cfgver` | `4` | one key per config register (`v<address>`) |
 
 At boot the stored revision is compared with `NVS_LAYOUT_VERSION`. If they differ the whole
 namespace is **erased** and rebuilt from the compiled defaults. Config keys are derived from the
@@ -395,7 +461,7 @@ codebase and to make safe changes.
 | File | Purpose |
 | :--- | :--- |
 | `src/main.cpp` | Arduino entry point; starts serial + `ArduinoLog`, constructs `Application`, forwards `loop()` to `app.processLoop()`. |
-| `include/Application.h`, `src/Application.cpp` | Owns `RuleEngine`, `ModbusDriver`, `BoilerController`, two `TemperatureDisplay`s and the `TemperatureSensor::Sensors`. Registers the 7 rules. Defines `SLAVE_ID = 77`. Bridges sensor callbacks to Modbus + rule commands. |
+| `include/Application.h`, `src/Application.cpp` | Owns `RuleEngine`, `NetworkConfig`, `SerialProtocolManager`, `BoilerController`, two `TemperatureDisplay`s and the `TemperatureSensor::Sensors`. Registers the 8 rules. Defines `SLAVE_ID = 77`. Bridges sensor callbacks to the Modbus register image + rule commands. |
 | `include/IRule.h` | Abstract rule interface: `getId`, `onInit`, `onStop`, `processCommand`, `onTimer`, `getName`. |
 | `include/ICommandDispatcher.h` | Interface the engine implements: `dispatchCommand`, `registerTimer`, `stopRule`. |
 | `include/RuleSetup.h` | `Command` struct + the `HostCommandID` / `InternalCommandID` enums + `isHostCommand()` + the `RuleState` / `StopReason` enums. **Single source of truth for command IDs and their audience.** |
@@ -408,8 +474,18 @@ codebase and to make safe changes.
 | `include/LowTemperatureBoostRule.h`, `src/LowTemperatureBoostRule.cpp` | Boiler low-temperature boost. |
 | `include/HeatPumpControlRule.h`, `src/HeatPumpControlRule.cpp` | Aggregates heat-pump relay requests. |
 | `include/BoilerControlRule.h`, `src/BoilerControlRule.cpp` | Aggregates boiler temperature requests; drives the boiler by emulating its NTC sensor the configured heat offset (default 10 °C) below the top-probe reading (MCP41010); safety timeouts. |
+| `include/DebugRule.h`, `src/DebugRule.cpp` | Manual debug override: drives the pot to a raw 0–255 step and sets the relay from config registers 256/257; brought in alone by `CMD_DEBUG_OVERRIDE` (ID 5). |
 | `include/BoilerController.h`, `src/BoilerController.cpp` | MCP41010 SPI digital pot + relay; °C→resistance→pot-step mapping. |
-| `include/ModbusDriver.h`, `src/ModbusDriver.cpp` | Modbus RTU slave, register map, UART task, command decode. |
+| `include/ModbusDriver.h`, `src/ModbusDriver.cpp` | Modbus RTU slave as an `ISerialProtocol`: register map, config/command decode, register mutex. |
+| `include/SerialProtocol.h` | `ISerialProtocol` (strategy interface) + `SerialProtocolId` + the mode/id helpers. |
+| `include/SerialTransport.h`, `src/SerialTransport.cpp` | RAII owner of UART2: pins, baud, RS485 mode, driver install, event queue, `flushInput()`. |
+| `include/SerialProtocolManager.h`, `src/SerialProtocolManager.cpp` | The `SerialTask`, the protocol registry, the switch policy and the transport-mode NVS. |
+| `include/ConsoleProtocol.h`, `src/ConsoleProtocol.cpp` | The native console as an `ISerialProtocol`. |
+| `include/TransportMode.h` | `TransportMode` enum + `transportModeName()` — which protocol owns the RS485 UART. |
+| `include/NativeConsole.h`, `src/NativeConsole.cpp` | Line-based console: framing + the command set. Driven by `ConsoleProtocol`. |
+| `include/NetworkConfig.h`, `src/NetworkConfig.cpp` | WiFi credentials + on/off flag, NVS namespace `net_cfg`. |
+| `include/NetworkStatus.h` | Live WiFi link state (no heavy includes, so the console can carry it). |
+| `include/NetworkManager.h`, `src/NetworkManager.cpp` | WiFi station, reconnect watchdog, mDNS, link status. |
 | `include/TemperatureSensor.h`, `src/TemperatureSensor.cpp` | NTC sampling task + Steinhart–Hart + alpha filter. |
 | `include/TemperatureDisplay.h`, `src/TemperatureDisplay.cpp` | 3-LED status display per probe. |
 | `include/Utils.h`, `src/Utils.cpp` | `utils::calculateProgress(current, target, start)`. |
@@ -421,6 +497,10 @@ codebase and to make safe changes.
 - **Observer / callbacks** — `std::function` callbacks connect sensors →
   `Application` and `BoilerController` → `Application`.
 - **Strategy** — each rule is an interchangeable `IRule` implementation.
+- **Strategy / Context** — `ISerialProtocol` is the strategy family (`ModbusDriver`,
+  `ConsoleProtocol`) and `SerialProtocolManager` is the context that owns the shared RS485
+  resource and decides which strategy is live. The port carries **one protocol at a time**;
+  switching is a policy decision made in exactly one place.
 - **Aggregator** — `HeatPumpControlRule` and `BoilerControlRule` merge many
   rule requests into one hardware action.
 - **RAII / rule-of-five** — classes are `final`, non-copyable, mostly non-movable,
@@ -468,7 +548,7 @@ the formatting and the UART traffic.
 **Add a new rule**
 
 1. Create `include/MyRule.h` and `src/MyRule.cpp` implementing `IRule`.
-2. Give it an unused ID bit in `getId()` (bits 0–4 and 14–15 are taken; use e.g. `32`, `64`, …).
+2. Give it an unused ID bit in `getId()` (bits 0–7 are taken; use e.g. `256` (bit 8), …).
 3. In `onInit` call `dispatcher.registerTimer(*this, intervalMs, recurring)` if the
    rule needs periodic work.
 4. Emit requests with `dispatcher.dispatchCommand({CMD_..., getId()})` and always
@@ -540,10 +620,47 @@ the formatting and the UART traffic.
   fault persists an error is still reported (once per 5 samples) and the status register stays at
   `Error`. Field check: unplug the probe for <5 s → nothing happens; keep it unplugged >5 s →
   `[TEMP] SENSOR RANGE EXCEEDED` + `Tripped` in register 14.
-- Rule IDs in use (all `1 << bit`, bits 0…6): `1` (MinTemperature), `2`
+- Rule IDs in use (all `1 << bit`, bits 0…7): `1` (MinTemperature), `2`
   (HighProductionYield), `4` (HotWaterBoost), `8` (Legionella), `16`
-  (LowTemperatureBoost), `32` (HeatPumpControl), `64` (BoilerControl).
+  (LowTemperatureBoost), `32` (HeatPumpControl), `64` (BoilerControl),
+  `128` (DebugRule, manual override).
+- `DebugRule` is a **manual debug override**, not a heating strategy: it is OFF by
+  default and is not part of the compiled default policy (`0x0073`). It is entered
+  with a single host command, `CMD_DEBUG_OVERRIDE` (ID `5`), which narrows the
+  enabled-rules mask to just bit 7 and applies the two debug config registers
+  (`256` pot step, `257` relay). Because that overwrites the policy, return to
+  normal operation by sending your usual mask (e.g. `0x0073`) again.
 - The config-override mask is 32-bit: input register 24 carries the rule half (bits 0…15) and
   input register 27 the system half (bits 16…31).
+- **The RS485 port speaks one protocol at a time.** Holding register `300` selects Modbus RTU
+  (`0`, the default) or the native serial console (`1`); the choice is persisted in NVS (namespace
+  `transport`) and survives a reboot. `SerialProtocolManager` owns that policy — `ModbusDriver`
+  only *reports* the write through `pendingSwitch()`, and the manager applies it **after** the
+  register write has been acknowledged, so a master never retransmits into a port that has already
+  gone quiet. While the port is in console mode the device looks **dead to a Modbus master** — the
+  **USB console (UART0) always accepts `MODE MODBUS`**, and that is the recovery path.
+- **The USB console is only polled when UART0 actually has bytes.** That keeps the RS485 console
+  (which keeps a half-typed line in its buffer) from being disturbed by an empty poll 50×/s. The
+  one remaining corner case is typing on both consoles *simultaneously*, which mixes a partial
+  line — the worst outcome is `ERR unknown-command`.
+- **The telemetry sink is still Modbus-shaped.** `Application` pushes sensor/boiler data through
+  `SerialProtocolManager::modbusProtocol().onXxx(...)`, i.e. straight into the register image.
+  When the WiFi link arrives this becomes a shared tank state that both transports read; the
+  accessor is the seam for that change.
+- WiFi credentials live in NVS namespace `net_cfg`, not in the register map (see §5.1). They are
+  written with `WIFI SET <ssid> <passphrase>` on the native console and removed with `WIFI CLEAR`.
+  Storing them is all the firmware does today — the WiFi stack itself is a later step.
+- `Serial.setRxBufferSize(1024)` is called in `setup()`: the USB console is polled by `ModbusTask`
+  every ~20 ms, so the default 256-byte RX buffer is too small for fast typing.
+- `NativeConsole` cannot use the obvious constant name `LINE_MAX` — it is a macro in `<limits.h>`
+  (`2048`) pulled in through the toolchain's `sys-include`, hence `LINE_CAPACITY`.
+- **The WiFi watchdog runs at 1 Hz, not on WiFi events.** `Application::processLoop()` calls
+  `NetworkManager::loop()` on the same tick as the log-level re-read, so a `WIFI SET …` from the
+  console reaches the link in about a second. `WiFi.setAutoReconnect(true)` covers the fast path;
+  the watchdog only re-issues `WiFi.begin()` (and deliberately never fights an in-flight attempt).
+- Adding the WiFi stack cost **~26 KB of static RAM** (6.2 % → 14.3 % of 320 KB) and **~435 KB of
+  flash** (10.8 % → 23.8 %), and it forces PlatformIO to rebuild the whole Arduino core once.
+- The line terminator is **`CR`, `LF` or `CRLF`** — Windows terminals differ (PuTTY sends a bare CR,
+  PlatformIO's monitor a bare LF), and an earlier revision only accepted LF.
 
 

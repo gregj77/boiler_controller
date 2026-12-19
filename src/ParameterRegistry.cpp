@@ -46,6 +46,13 @@ const ParameterRegistry::ParameterDescriptor ParameterRegistry::DESCRIPTORS[DESC
     // System / diagnostics (bitpos 16, base 328, offset 6).  Appended last, like the two
     // rows above, so the index of every earlier row stays put.
     {334, ParameterBit::SYSTEM,         6,    5,      0,     6, false, "System log level"},
+    // Debug (bitpos 7, base 256).  Manual hardware override used only while DebugRule
+    // owns the hardware (host command CMD_DEBUG_OVERRIDE, ID 5): a raw MCP41010 pot
+    // step and a direct heat-pump relay state.  Appended last, like the rows above, so
+    // the index of every earlier row stays put.  The default pot step (232) is the
+    // idle / off position the boiler already sits at, so a fresh board powers up safe.
+    {256, ParameterBit::DEBUG,          0,  232,      0,   255, false, "Debug pot step"},
+    {257, ParameterBit::DEBUG,          1,    0,      0,     1, false, "Debug relay state"},
 };
 
 namespace {
@@ -426,6 +433,18 @@ SystemParams ParameterRegistry::getConfig<SystemParams>(uint32_t ruleId) const {
     {
         RegistryLock guard(_lock);
         cfg.logLevel = static_cast<uint8_t>(_values[20]);
+    }
+    return cfg;
+}
+
+template<>
+DebugParams ParameterRegistry::getConfig<DebugParams>(uint32_t ruleId) const {
+    (void)ruleId;
+    DebugParams cfg;
+    {
+        RegistryLock guard(_lock);
+        cfg.potStep = static_cast<uint8_t>(_values[21]);
+        cfg.relay   = static_cast<uint8_t>(_values[22]);
     }
     return cfg;
 }

@@ -219,6 +219,22 @@ void RuleEngine::onProcessCommand() {
                 handleCancelRules(static_cast<uint16_t>(cmd.data));
                 break;
 
+            case CMD_DEBUG_OVERRIDE:
+                // Manual debug override: the debug rule takes exclusive control of the
+                // hardware.  Narrow the policy to just that rule, (re)start it from any
+                // latched state, and only then let it apply the pot step / relay state —
+                // after this pass the other rules' onStop() handlers have already
+                // released the relay and driven the pot to idle, so the debug values
+                // are the ones that survive.
+                handleSetRulesMask(DEBUG_RULE_ID);
+                handleTriggerRules(DEBUG_RULE_ID);
+                for (auto& slot : _rules) {
+                    if (slot.rule->getId() == DEBUG_RULE_ID && slot.isRunning()) {
+                        slot.rule->processCommand(cmd, *this);
+                    }
+                }
+                break;
+
             case CMD_CLEAR_CONFIG: {
                 // 32-bit: low half = rule config groups, high half = system groups.
                 const uint32_t mask = static_cast<uint32_t>(cmd.data);
