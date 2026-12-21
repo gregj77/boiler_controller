@@ -2,33 +2,20 @@
 #include <ArduinoLog.h>
 #include "ModbusDriver.h"
 #include "ParameterRegistry.h"
+#include "RegisterImage.h"
 
-#define TOP_TANK_TEMP_REGISTER 0
-#define BOTTOM_TANK_TEMP_REGISTER 1
-#define BOILER_RELAY_REGISTER 2
-#define BOILER_TEMPS_REGISTER 3
-#define BOILER_PROGRESS_REGISTER 4
-#define HEAT_PUMP_REQUESTS_REGISTER 5
-#define RUNNING_RULES_MASK_REGISTER 6
-#define ENABLED_RULES_MASK_REGISTER 7
-#define RULE_STATE_BASE_REGISTER 8
-#define RULE_COUNT 16
-#define DEVICE_ID_REGISTER 21
-#define CONFIG_OVERRIDE_MASK_REGISTER 24
-#define CONFIG_WRITE_STATUS_REGISTER 25
-#define HOST_CMD_REJECT_REGISTER 26
-#define SYSTEM_OVERRIDE_MASK_REGISTER 27
-
-#define CMD_TYPE_REG 1000
-#define CMD_LOW_REG  1001
-#define CMD_HIGH_REG 1002
+// The address constants live in RegisterMap.h; pull them into this translation
+// unit so the registration/refresh code reads exactly as before.
+using namespace registermap;
 
 ModbusDriver::ModbusDriver(Stream& port, uint8_t slaveId, RuleEngine& ruleEngine,
-                           ParameterRegistry& parameterRegistry) noexcept
+                           ParameterRegistry& parameterRegistry,
+                           RegisterImage& registerImage) noexcept
 : _serialPort(port, slaveId)
 , _dataLock(xSemaphoreCreateMutex())
 , _ruleEngine(ruleEngine)
-, _parameterRegistry(parameterRegistry) {}
+, _parameterRegistry(parameterRegistry)
+, _image(registerImage) {}
 
 void ModbusDriver::begin(uint32_t baud) {
     // Modbus RTU frame timing (t1.5 / t3.5).  The UART itself — pins, baud, the
@@ -102,7 +89,10 @@ void ModbusDriver::onSerialData(Stream& in, Print& out) {
 
     Command cmd;
 
-    refreshInputBank();
+    // Pull the derived block from the engine/registry, then mirror the shared
+    // image into the ModbusSerial bank before answering.
+    _image.refreshDerived(_ruleEngine);
+    publishInputBank();
 
     // Push registry-side changes into the registers before answering, so a
     // read never returns a stale value after e.g. CMD_CLEAR_CONFIG.
@@ -153,102 +143,22 @@ void ModbusDriver::setTransportMode(TransportMode mode) {
         _lastTransportModeRegister = value;
         xSemaphoreGive(_dataLock);
     }
+    // Keep the shared read model in step, so a TCP client reading holding register
+    // 300 sees the mode the RTU master (or the console) selected.
+    _image.setTransportMode(value);
 }
 
-void ModbusDriver::refreshInputBank() {
-    _serialPort.Ireg(RUNNING_RULES_MASK_REGISTER, _ruleEngine.getRunningRulesMask());
-    _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
-    for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
-        _serialPort.Ireg(RULE_STATE_BASE_REGISTER + bit,
-                         static_cast<uint16_t>(_ruleEngine.getRuleState(bit)));
+void ModbusDriver::publishInputBank() {
+    // One lock, one copy: the RTU bank *is* the shared image, mirrored.
+    uint16_t bank[registermap::INPUT_REGISTER_COUNT];
+    _image.copyInputTo(bank, registermap::INPUT_REGISTER_COUNT);
+    for (uint16_t address = 0; address < registermap::INPUT_REGISTER_COUNT; ++address) {
+        _serialPort.Ireg(address, bank[address]);
     }
-    _serialPort.Ireg(HOST_CMD_REJECT_REGISTER, _ruleEngine.getLastRejectedHostCommand());
-    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER,
-                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask()));
-    _serialPort.Ireg(SYSTEM_OVERRIDE_MASK_REGISTER,
-                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask() >> 16));
-    _serialPort.Ireg(CONFIG_WRITE_STATUS_REGISTER, _parameterRegistry.getLastWriteStatus());
-    // fix device id to always contain slave id
+
+    // Device id is holding and is re-asserted every frame (a master could write it).
     _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
     _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
-}
-
-void ModbusDriver::refreshInputRegisters() {
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        refreshInputBank();
-        xSemaphoreGive(_dataLock);
-    }
-}
-
-uint16_t ModbusDriver::readInputRegister(uint16_t address) {
-    uint16_t value = 0;
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        value = _serialPort.Ireg(address);
-        xSemaphoreGive(_dataLock);
-    }
-    return value;
-}
-
-uint16_t ModbusDriver::readHoldingRegister(uint16_t address) {
-    uint16_t value = 0;
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        value = _serialPort.Hreg(address);
-        xSemaphoreGive(_dataLock);
-    }
-    return value;
-}
-
-void ModbusDriver::onNewTankTopTemperature(float temperatureReading, TempReading ledStatus) {
-    uint16_t data = packData(temperatureReading, ledStatus);
-
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        _serialPort.Ireg(TOP_TANK_TEMP_REGISTER, data);
-        xSemaphoreGive(_dataLock);
-    }
-}
-
-void ModbusDriver::onNewTankBottomTemperature(float temperatureReading, TempReading ledStatus) {
-    uint16_t data = packData(temperatureReading, ledStatus);
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        _serialPort.Ireg(BOTTOM_TANK_TEMP_REGISTER, data);
-        xSemaphoreGive(_dataLock);
-    }
-}
-
-void ModbusDriver::onBoilerStatusChanged(float outputTemp, bool relayOn) {
-    Log.verboseln("[MODBUS] Boiler status: relay %s, output %F °C", relayOn ? "ON" : "OFF", outputTemp);
-    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        _serialPort.Ireg(BOILER_RELAY_REGISTER, relayOn ? 1 : 0);
-        xSemaphoreGive(_dataLock);
-    }
-}
-
-void ModbusDriver::onBoilerTemperatures(uint16_t setpointCelsius, uint16_t outputCelsius) {
-    // reg3 packs two whole °C values in one 16-bit register: high byte = setpoint,
-    // low byte = temperature fed to the (gas) boiler. Clamp to the byte range.
-    const uint8_t setpoint = (setpointCelsius > 100) ? 100 : static_cast<uint8_t>(setpointCelsius);
-    const uint8_t output   = (outputCelsius   > 100) ? 100 : static_cast<uint8_t>(outputCelsius);
-    const uint16_t data = static_cast<uint16_t>((static_cast<uint16_t>(setpoint) << 8) | output);
-    // Change-gated trace: one line per actual change, so the boiler link stays observable at the
-    // default TRACE level without flooding the console (this runs on every main-loop iteration).
-    if (data != _lastBoilerTemps) {
-        _lastBoilerTemps = data;
-        Log.traceln("[MODBUS] reg %d = 0x%x (setpoint %d °C, given %d °C)",
-                    BOILER_TEMPS_REGISTER, data, setpoint, output);
-    }
-    _serialPort.Ireg(BOILER_TEMPS_REGISTER, data);
-}
-
-uint16_t ModbusDriver::packData(float temperatureReading, TempReading ledStatus) const {
-    uint16_t rawTemp = static_cast<uint16_t>(temperatureReading * 10) & 0x03FF;
-    uint16_t rawLed = static_cast<uint16_t>(ledStatus) * 10000;
-
-    return rawTemp + rawLed;
-}
-
-void ModbusDriver::onObservabilityData(uint16_t heatingProgress, uint16_t heatPumpRequests) {
-    _serialPort.Ireg(BOILER_PROGRESS_REGISTER, heatingProgress);
-    _serialPort.Ireg(HEAT_PUMP_REQUESTS_REGISTER, heatPumpRequests);
 }
 
 void ModbusDriver::syncConfigRegisters() {

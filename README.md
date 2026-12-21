@@ -366,9 +366,9 @@ NET?                                 -> NET state=connected ip=192.168.1.42 rssi
 
 ### 5.3 Modbus TCP spike (port 502)
 
-A second transport over the **same** register image: `ModbusTcpServer` reads through `ModbusDriver`
-(`readInputRegister` / `readHoldingRegister`), so nothing is duplicated and there is no second
-source of truth to keep in sync.
+A second transport over the **same** register image: `ModbusTcpServer` reads the shared
+`RegisterImage` (`readInput` / `readHolding`), so nothing is duplicated and there is no second
+source of truth to keep in sync. The TCP path no longer goes through `ModbusDriver`.
 
 * Implemented: **FC 03** (read holding) and **FC 04** (read input), plus exception responses
   `0x01` / `0x02` / `0x03`. That covers everything the adapter reads today.
@@ -378,10 +378,12 @@ source of truth to keep in sync.
 * It runs in its own task (`ModbusTcpTask`, core 0, priority 5) because the main loop blocks up to a
   second in the rule-engine queue — far too slow for TCP. It binds the port only once WiFi is
   connected and unbinds it if the link drops.
-* The input bank is otherwise republished only when an RTU frame arrives, so the server calls
-  `refreshInputRegisters()` before an input read; a TCP-only client therefore never sees stale masks.
-* An address that was never registered reads as `0` (the RTU library's behaviour) — the server does
-  not try to tell "not registered" from "registered and zero".
+* FC 04 serves the input bank from `RegisterImage`; FC 03 serves the config block from
+  `ParameterRegistry` (thread-safe) plus the synthesised device id (21 = 0, 22 = slave id) and the
+  transport selector (300). `RegisterImage::refreshDerived()` runs in the main loop and before every
+  RTU frame, so a TCP-only client never sees stale masks.
+* An address that holds no parameter reads as `0` — the server does not try to tell "not present"
+  from "present and zero".
 * Verify with `tools/modbustcp_probe.ps1 -Target <ip>` — raw TCP, no adapter and no GoWater involved.
 
 > **Verified on hardware (2026-12-19).** Over WiFi (`home_office_salon`, `192.168.0.182`) the probe
@@ -689,10 +691,11 @@ the formatting and the UART traffic.
 
 **Add a new Modbus register**
 
-1. Add a `#define`/constant in `src/ModbusDriver.cpp` and register it in
-   `initializeTaskLoop()` (`addIreg`/`addHreg`).
-2. Update it through the mutex-protected helpers (`onNewTankTopTemperature`,
-   etc.) or add a new `onXxx` method.
+1. Add the address constant to `include/RegisterMap.h`, then register it in
+   `ModbusDriver::begin()` (`addIreg`/`addHreg`).
+2. Input registers: extend `RegisterImage` — a telemetry setter (0..5), or the derived
+   block in `refreshDerived()` (6..27).  Holding config registers: add it to the
+   `ParameterRegistry` descriptor table instead.
 3. Document it in `communication_interface.md` (§1, register map).
 
 **Add a new configurable parameter**
@@ -773,10 +776,11 @@ the formatting and the UART traffic.
   (which keeps a half-typed line in its buffer) from being disturbed by an empty poll 50×/s. The
   one remaining corner case is typing on both consoles *simultaneously*, which mixes a partial
   line — the worst outcome is `ERR unknown-command`.
-- **The telemetry sink is still Modbus-shaped.** `Application` pushes sensor/boiler data through
-  `SerialProtocolManager::modbusProtocol().onXxx(...)`, i.e. straight into the register image.
-  When the WiFi link arrives this becomes a shared tank state that both transports read; the
-  accessor is the seam for that change.
+- **The register image is shared, not Modbus-shaped anymore.** `RegisterImage` owns the input bank
+  (0..27) and the telemetry that feeds it; both transports read it. `Application` pushes sensor /
+  boiler readings into the image and `RuleEngine` publishes the boiler observability straight into it,
+  so nothing has to be pumped through `SerialProtocolManager::modbusProtocol()` any more. The RTU
+  driver mirrors the image into its `ModbusSerial` bank before answering.
 - WiFi credentials live in NVS namespace `net_cfg`, not in the register map (see §5.1). They are
   written with `WIFI SET <ssid> <passphrase>` on the native console and removed with `WIFI CLEAR`.
   Storing them is all the firmware does today — the WiFi stack itself is a later step.

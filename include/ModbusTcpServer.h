@@ -5,7 +5,7 @@
 
 #include "CommsWatchdog.h"
 
-class ModbusDriver;
+class RegisterImage;
 
 // ───────────────────────────────────────────────────────────────────────────
 //  ModbusTcpServer                      *** SPIKE ***
@@ -29,7 +29,7 @@ class ModbusTcpServer final {
     public:
         static constexpr uint16_t PORT = 502;
 
-        explicit ModbusTcpServer(ModbusDriver& registers, CommsWatchdog& watchdog) noexcept;
+        explicit ModbusTcpServer(RegisterImage& registers, CommsWatchdog& watchdog) noexcept;
         ~ModbusTcpServer();
 
         ModbusTcpServer(const ModbusTcpServer&) = delete;
@@ -70,7 +70,7 @@ class ModbusTcpServer final {
         static size_t buildException(const uint8_t* request, uint8_t* response,
                                      uint8_t function, uint8_t code);
 
-        ModbusDriver& _registers;
+        RegisterImage& _registers;
         CommsWatchdog& _watchdog;
         WiFiServer _server;
         WiFiClient _client;

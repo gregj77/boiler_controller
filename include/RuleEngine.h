@@ -11,6 +11,7 @@
 #include "RuleSetup.h"
 
 class ParameterRegistry;
+class RegisterImage;
 
 class RuleEngine final : public ICommandDispatcher {
 private:
@@ -50,12 +51,13 @@ private:
     uint16_t _stoppedMask;
     RuleState _ruleStates[RULE_BIT_COUNT];
     uint16_t _lastRejectedHostCommand;
-    uint16_t _heatingProgress;
-    uint16_t _heatPumpRequests;
-    uint16_t _boilerSetpoint;
-    uint16_t _boilerOutputTemp;
 
     ParameterRegistry& _parameterRegistry;
+    // Telemetry produced by the boiler rules (progress, heat-pump requests,
+    // setpoint, given-to-boiler temperature) is published straight into the shared
+    // register image instead of being accumulated here: the engine routes commands,
+    // it does not hold observability state.
+    RegisterImage& _image;
 
     // Persisted policy + stop latches, so they survive a reboot:
     //   enabled   — the rules the user allows to act (policy)
@@ -86,7 +88,8 @@ private:
     static uint8_t bitIndexOf(uint16_t ruleId);
 
 public:
-    explicit RuleEngine(ParameterRegistry& parameterRegistry) noexcept;
+    explicit RuleEngine(ParameterRegistry& parameterRegistry,
+                        RegisterImage& registerImage) noexcept;
     ~RuleEngine();
 
     void init();
@@ -111,10 +114,6 @@ public:
     RuleState getRuleState(uint8_t bitpos) const {
         return (bitpos < RULE_BIT_COUNT) ? _ruleStates[bitpos] : RuleState::Disabled;
     }
-    uint16_t getHeatingProgress() const { return _heatingProgress; };
-    uint16_t getHeatPumpRequests() const { return _heatPumpRequests; };
-    uint16_t getBoilerSetpoint() const { return _boilerSetpoint; };
-    uint16_t getBoilerOutputTemp() const { return _boilerOutputTemp; };
 
     RuleEngine(const RuleEngine&) = delete;
     RuleEngine(RuleEngine&&) = delete;

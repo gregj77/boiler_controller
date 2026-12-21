@@ -15,11 +15,12 @@
 #define SLAVE_ID 77
 
 Application::Application() noexcept: 
-        _ruleEngine(_parameterRegistry),
+        _registerImage(_parameterRegistry, static_cast<uint8_t>(SLAVE_ID)),
+        _ruleEngine(_parameterRegistry, _registerImage),
         _networkManager(_networkConfig),
-        _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _networkConfig,
+        _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _registerImage, _networkConfig,
                        [this]() { return _networkManager.status(); }, _commsWatchdog),
-        _tcpServer(_serialManager.modbusProtocol(), _commsWatchdog),
+        _tcpServer(_registerImage, _commsWatchdog),
         _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
         _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
         _boilerController([this](float temperature, bool relay) { 
@@ -68,19 +69,22 @@ void Application::setup() {
 
 
 void Application::handleBoilerStatusChange(float outputTemp, bool relayOn) {
-    _serialManager.modbusProtocol().onBoilerStatusChanged(outputTemp, relayOn);
+    // The controller already logs the output temperature; the register image only
+    // needs the relay state.
+    (void)outputTemp;
+    _registerImage.setBoilerRelay(relayOn);
 }
 
 void Application::handleTopTemp(float measuredTemperature) {
     if (isnan(measuredTemperature)) {
         Log.warningln("[APP] Received NaN temperature reading for top sensor");
         _topDisplay.onMeasureError();
-        _serialManager.modbusProtocol().onNewTankTopTemperature(0, TempReading::Error);
+        _registerImage.setTopTemperature(0, TempReading::Error);
         _ruleEngine.dispatchCommand({CMD_TOP_SENSOR_ERROR, 0});
         return;
     } else {
         auto reading = _topDisplay.onNewTemperatureReading(measuredTemperature);
-        _serialManager.modbusProtocol().onNewTankTopTemperature(measuredTemperature, reading);
+        _registerImage.setTopTemperature(measuredTemperature, reading);
         _ruleEngine.dispatchCommand({CMD_NOTIFY_TEMP_TOP, static_cast<int32_t>(measuredTemperature * 100)});
     }
 }
@@ -89,12 +93,12 @@ void Application::handleBottomTemp(float measuredTemperature) {
     if (isnan(measuredTemperature)) {
         Log.warningln("[APP] Received NaN temperature reading for bottom sensor");
         _bottomDisplay.onMeasureError();
-        _serialManager.modbusProtocol().onNewTankBottomTemperature(0, TempReading::Error);
+        _registerImage.setBottomTemperature(0, TempReading::Error);
         _ruleEngine.dispatchCommand({CMD_BOTTOM_SENSOR_ERROR, 0});
         return;
     } else {
         auto reading = _bottomDisplay.onNewTemperatureReading(measuredTemperature);
-        _serialManager.modbusProtocol().onNewTankBottomTemperature(measuredTemperature, reading);
+        _registerImage.setBottomTemperature(measuredTemperature, reading);
         _ruleEngine.dispatchCommand({CMD_NOTIFY_TEMP_BOTTOM, static_cast<int32_t>(measuredTemperature * 100)});
     }
 }
@@ -123,8 +127,10 @@ void Application::processLoop() {
         _sensors.requireSensorUpdate();
     }
 
-    _serialManager.modbusProtocol().onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
-    _serialManager.modbusProtocol().onBoilerTemperatures(_ruleEngine.getBoilerSetpoint(), _ruleEngine.getBoilerOutputTemp());
+    // Publish the derived block (rule masks/states, override masks) so both transports
+    // read current values: telemetry regs 0..5 are written by the sensor/boiler
+    // callbacks above and by the engine when it consumes CMD_BOILER_*.
+    _registerImage.refreshDerived(_ruleEngine);
 
     // The log level is a config parameter (register 334): re-read it once a second so a
     // write from the master takes effect without a reboot.

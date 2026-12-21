@@ -1,5 +1,6 @@
 #pragma once
 #include "RuleEngine.h"
+#include "RegisterImage.h"
 #include "SerialProtocolManager.h"
 #include "BoilerController.h"
 #include "TemperatureDisplay.h"
@@ -15,6 +16,8 @@
 class Application final {
 private:
     ParameterRegistry _parameterRegistry;
+    // The shared register image: both transports read it, the sensors/engine write it.
+    RegisterImage _registerImage;
     RuleEngine _ruleEngine;
 
     // WiFi credentials, the WiFi link, and the serial strategy manager (which owns

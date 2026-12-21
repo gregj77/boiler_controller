@@ -13,6 +13,7 @@
 class NetworkConfig;
 class ParameterRegistry;
 class RuleEngine;
+class RegisterImage;
 
 // ───────────────────────────────────────────────────────────────────────────
 //  SerialProtocolManager
@@ -43,6 +44,7 @@ class SerialProtocolManager final {
 
         SerialProtocolManager(uint8_t slaveId, RuleEngine& ruleEngine,
                               ParameterRegistry& parameterRegistry,
+                              RegisterImage& registerImage,
                               NetworkConfig& networkConfig,
                               ConsoleProtocol::NetworkStatusProvider networkStatus,
                               CommsWatchdog& watchdog) noexcept;
@@ -56,11 +58,6 @@ class SerialProtocolManager final {
         void begin();
 
         TransportMode getTransportMode() const noexcept { return _mode; }
-
-        // Telemetry sink.  Application pushes sensor/boiler data straight into the
-        // Modbus protocol today; when the WiFi link lands this becomes a shared tank
-        // state both transports read (see README, "Known quirks").
-        ModbusDriver& modbusProtocol() noexcept { return _modbus; }
 
     private:
         static constexpr const char* NVS_NAMESPACE = "transport";

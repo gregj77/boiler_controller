@@ -1,6 +1,6 @@
 #include "ModbusTcpServer.h"
 
-#include "ModbusDriver.h"
+#include "RegisterImage.h"
 
 #include <ArduinoLog.h>
 
@@ -17,7 +17,7 @@ namespace {
     }
 }
 
-ModbusTcpServer::ModbusTcpServer(ModbusDriver& registers, CommsWatchdog& watchdog) noexcept
+ModbusTcpServer::ModbusTcpServer(RegisterImage& registers, CommsWatchdog& watchdog) noexcept
 : _registers(registers)
 , _watchdog(watchdog)
 , _server(PORT)
@@ -183,12 +183,6 @@ size_t ModbusTcpServer::buildFrame(const uint8_t* request, uint8_t* response) {
         return buildException(request, response, function, EX_ILLEGAL_DATA_VALUE);
     }
 
-    // The derived part of the input bank is otherwise only published when an RTU
-    // frame arrives, so a TCP-only client would read stale masks.
-    if (function == FC_READ_INPUT_REGISTERS) {
-        _registers.refreshInputRegisters();
-    }
-
     response[0] = request[0];
     response[1] = request[1];
     response[2] = 0;
@@ -199,9 +193,12 @@ size_t ModbusTcpServer::buildFrame(const uint8_t* request, uint8_t* response) {
 
     for (uint16_t index = 0; index < quantity; ++index) {
         const uint16_t address = static_cast<uint16_t>(start + index);
+        // The shared image is kept current by the main loop, so no per-request
+        // "refresh" hook is needed: FC04 serves the input bank, FC03 the config
+        // block (delegated to the registry) plus the synthesised device id.
         const uint16_t value = (function == FC_READ_INPUT_REGISTERS)
-                             ? _registers.readInputRegister(address)
-                             : _registers.readHoldingRegister(address);
+                             ? _registers.readInput(address)
+                             : _registers.readHolding(address);
         writeBigEndian16(response + MBAP_LENGTH + 2 + static_cast<size_t>(index) * 2, value);
     }
 
