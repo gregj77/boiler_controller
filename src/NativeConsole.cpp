@@ -3,6 +3,7 @@
 
 #include <ArduinoLog.h>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -19,11 +20,13 @@ namespace {
 NativeConsole::NativeConsole(NetworkConfig& networkConfig,
                              ModeProvider modeProvider,
                              ModeSwitchCallback switchTransport,
-                             NetworkStatusProvider networkStatus) noexcept
+                             NetworkStatusProvider networkStatus,
+                             CommsWatchdog& watchdog) noexcept
 : _networkConfig(networkConfig)
 , _modeProvider(std::move(modeProvider))
 , _switchTransport(std::move(switchTransport))
 , _networkStatus(std::move(networkStatus))
+, _watchdog(watchdog)
 , _line{}
 , _lineLength(0)
 , _overflowed(false) {}
@@ -106,6 +109,10 @@ void NativeConsole::feedLine(const char* line, Print& out) {
         printWifiStatus(out);
     } else if (strcmp(command, "NET?") == 0) {
         handleNet(out);
+    } else if (strcmp(command, "WATCHDOG?") == 0) {
+        handleWatchdog("", out);
+    } else if (strcmp(command, "WATCHDOG") == 0) {
+        handleWatchdog(arguments, out);
     } else if (strcmp(command, "WIFI") == 0) {
         handleWifi(arguments, out);
     } else if (strcmp(command, "REBOOT") == 0) {
@@ -216,6 +223,56 @@ NetworkStatus NativeConsole::networkStatus() const {
     return fallback;
 }
 
+void NativeConsole::handleWatchdog(const char* arguments, Print& out) {
+    char action[TOKEN_CAPACITY];
+    readToken(arguments, action, sizeof(action));
+
+    if (action[0] == '\0') {
+        out.print("WATCHDOG mode=");
+        out.print(_watchdog.modeName());
+        out.print(" timeout=");
+        out.print(_watchdog.timeoutMinutes());
+        out.print("min armed=");
+        out.print(_watchdog.armed() ? 1 : 0);
+        out.print(" silent=");
+        out.print(_watchdog.minutesSinceHeartbeat());
+        out.println("min");
+        return;
+    }
+
+    if (strcmp(action, "OFF") == 0) {
+        _watchdog.setMode(CommsWatchdog::Mode::Off);
+        out.println("OK");
+        return;
+    }
+
+    if (strcmp(action, "ONCE") == 0) {
+        _watchdog.setMode(CommsWatchdog::Mode::Once);
+        out.println("OK");
+        return;
+    }
+
+    if (strcmp(action, "REPEAT") == 0) {
+        _watchdog.setMode(CommsWatchdog::Mode::Repeat);
+        out.println("OK");
+        return;
+    }
+
+    // A bare number is the common case: repeat every <minutes> while silent.
+    char* end = nullptr;
+    const unsigned long minutes = strtoul(action, &end, 10);
+    if (end == action || *end != '\0' || minutes == 0) {
+        out.println("ERR usage: WATCHDOG | WATCHDOG <min> (repeat) | WATCHDOG ONCE | REPEAT | OFF");
+        return;
+    }
+
+    _watchdog.setTimeoutMinutes(static_cast<uint32_t>(minutes));
+    _watchdog.setMode(CommsWatchdog::Mode::Repeat);
+    out.print("OK mode=repeat timeout=");
+    out.print(_watchdog.timeoutMinutes());
+    out.println("min");
+}
+
 void NativeConsole::handleNet(Print& out) const {
     const NetworkStatus status = networkStatus();
     out.print("NET state=");
@@ -268,6 +325,8 @@ void NativeConsole::handleHelp(Print& out) const {
     out.println("  WIFI CLEAR             -> forget the credentials");
     out.println("  WIFI ON | WIFI OFF     -> enable / disable the network link");
     out.println("  NET?                   -> live link: state, ip, rssi, mdns host");
+    out.println("  WATCHDOG [<min>|ONCE|REPEAT|OFF]");
+    out.println("                         -> restart if no Modbus read; <min> implies REPEAT");
     out.println("  REBOOT                 -> restart the controller");
 }
 

@@ -1126,6 +1126,9 @@ polled when bytes are actually waiting, so an idle poll cannot disturb a half-ty
 | `WIFI CLEAR` | `OK` | forget the credentials and disable the link |
 | `WIFI ON` / `WIFI OFF` | `OK` | enable / disable the network link |
 | `NET?` | `NET state=… ip=… rssi=… host=…` | live link state and the mDNS name |
+| `WATCHDOG?` | `WATCHDOG mode=off\|once\|repeat timeout=<min>min armed=0\|1 silent=<min>min` | comms-watchdog state |
+| `WATCHDOG <minutes>` | `OK mode=repeat timeout=<min>min` | **repeat** every `<min>` while silent (clamped `5…1440`) |
+| `WATCHDOG ONCE` / `REPEAT` / `OFF` | `OK` | pick the mode, keep the timeout |
 | `REBOOT` | `OK rebooting` | restart the controller |
 
 Notes:

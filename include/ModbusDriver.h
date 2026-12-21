@@ -61,6 +61,17 @@ class ModbusDriver final : public ISerialProtocol {
         // step (so a master reads the truth) and the acknowledged value is remembered.
         void setTransportMode(TransportMode mode);
 
+        // ── Read-only view of the register bank, for a second transport ──────────
+        // Modbus TCP serves the *same* registers the RTU path holds, so nothing is
+        // duplicated.  All three are lock-guarded and safe to call from another task.
+        //
+        // The input bank is normally refreshed when an RTU frame arrives; a TCP-only
+        // client would therefore read stale masks, so refreshInputRegisters() is
+        // provided (and called by the TCP server before an input read).
+        void refreshInputRegisters();
+        uint16_t readInputRegister(uint16_t address);
+        uint16_t readHoldingRegister(uint16_t address);
+
         void onNewTankTopTemperature(float temperatureReading, TempReading ledStatus);
         void onNewTankBottomTemperature(float temperatureReading, TempReading ledStatus);
         void onBoilerStatusChanged(float outputTemp, bool relayOn);
@@ -69,6 +80,10 @@ class ModbusDriver final : public ISerialProtocol {
 
     private:
         static constexpr size_t MAX_CONFIG_PARAMETERS = 32;
+
+        // Republish the derived part of the input bank (rule masks, per-rule state,
+        // override masks, device id) from the engine/registry.  Caller holds _dataLock.
+        void refreshInputBank();
 
         void syncConfigRegisters();
         uint16_t packData(float temperatureReading, TempReading ledStatus) const;

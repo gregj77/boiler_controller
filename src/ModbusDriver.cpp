@@ -102,21 +102,7 @@ void ModbusDriver::onSerialData(Stream& in, Print& out) {
 
     Command cmd;
 
-    _serialPort.Ireg(RUNNING_RULES_MASK_REGISTER, _ruleEngine.getRunningRulesMask());
-    _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
-    for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
-        _serialPort.Ireg(RULE_STATE_BASE_REGISTER + bit,
-                         static_cast<uint16_t>(_ruleEngine.getRuleState(bit)));
-    }
-    _serialPort.Ireg(HOST_CMD_REJECT_REGISTER, _ruleEngine.getLastRejectedHostCommand());
-    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER,
-                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask()));
-    _serialPort.Ireg(SYSTEM_OVERRIDE_MASK_REGISTER,
-                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask() >> 16));
-    _serialPort.Ireg(CONFIG_WRITE_STATUS_REGISTER, _parameterRegistry.getLastWriteStatus());
-    // fix device id to always contain slave id
-    _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
-    _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
+    refreshInputBank();
 
     // Push registry-side changes into the registers before answering, so a
     // read never returns a stale value after e.g. CMD_CLEAR_CONFIG.
@@ -167,6 +153,49 @@ void ModbusDriver::setTransportMode(TransportMode mode) {
         _lastTransportModeRegister = value;
         xSemaphoreGive(_dataLock);
     }
+}
+
+void ModbusDriver::refreshInputBank() {
+    _serialPort.Ireg(RUNNING_RULES_MASK_REGISTER, _ruleEngine.getRunningRulesMask());
+    _serialPort.Ireg(ENABLED_RULES_MASK_REGISTER, _ruleEngine.getEnabledRulesMask());
+    for (uint8_t bit = 0; bit < RULE_COUNT; ++bit) {
+        _serialPort.Ireg(RULE_STATE_BASE_REGISTER + bit,
+                         static_cast<uint16_t>(_ruleEngine.getRuleState(bit)));
+    }
+    _serialPort.Ireg(HOST_CMD_REJECT_REGISTER, _ruleEngine.getLastRejectedHostCommand());
+    _serialPort.Ireg(CONFIG_OVERRIDE_MASK_REGISTER,
+                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask()));
+    _serialPort.Ireg(SYSTEM_OVERRIDE_MASK_REGISTER,
+                     static_cast<uint16_t>(_parameterRegistry.getOverrideMask() >> 16));
+    _serialPort.Ireg(CONFIG_WRITE_STATUS_REGISTER, _parameterRegistry.getLastWriteStatus());
+    // fix device id to always contain slave id
+    _serialPort.Hreg(DEVICE_ID_REGISTER, 0);
+    _serialPort.Hreg(DEVICE_ID_REGISTER + 1, _serialPort.getSlaveId());
+}
+
+void ModbusDriver::refreshInputRegisters() {
+    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        refreshInputBank();
+        xSemaphoreGive(_dataLock);
+    }
+}
+
+uint16_t ModbusDriver::readInputRegister(uint16_t address) {
+    uint16_t value = 0;
+    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        value = _serialPort.Ireg(address);
+        xSemaphoreGive(_dataLock);
+    }
+    return value;
+}
+
+uint16_t ModbusDriver::readHoldingRegister(uint16_t address) {
+    uint16_t value = 0;
+    if (xSemaphoreTake(_dataLock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        value = _serialPort.Hreg(address);
+        xSemaphoreGive(_dataLock);
+    }
+    return value;
 }
 
 void ModbusDriver::onNewTankTopTemperature(float temperatureReading, TempReading ledStatus) {

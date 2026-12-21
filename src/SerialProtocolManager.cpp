@@ -7,14 +7,15 @@
 SerialProtocolManager::SerialProtocolManager(uint8_t slaveId, RuleEngine& ruleEngine,
                                              ParameterRegistry& parameterRegistry,
                                              NetworkConfig& networkConfig,
-                                             ConsoleProtocol::NetworkStatusProvider networkStatus) noexcept
+                                             ConsoleProtocol::NetworkStatusProvider networkStatus,
+                                             CommsWatchdog& watchdog) noexcept
 : _ruleEngine(ruleEngine)
 , _parameterRegistry(parameterRegistry)
 , _networkConfig(networkConfig)
 , _transport(Serial2, UART_PORT, RX_PIN, TX_PIN, DIR_PIN, BAUD_RATE)
 , _modbus(_transport.port(), slaveId, ruleEngine, parameterRegistry)
 , _mode(TransportMode::Modbus)
-, _console(networkConfig, [this]() { return _mode; }, std::move(networkStatus))
+, _console(networkConfig, [this]() { return _mode; }, std::move(networkStatus), watchdog)
 , _active(&_modbus)
 , _nvsReady(false) {}
 

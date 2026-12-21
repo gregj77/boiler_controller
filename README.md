@@ -122,6 +122,8 @@ LED thresholds (`TemperatureDisplay.cpp`):
 | `ConsoleProtocol` | `ConsoleProtocol.h/.cpp` | The native console as an `ISerialProtocol` — a `MODE …` line only *records* a switch request. |
 | `NetworkConfig` | `NetworkConfig.h/.cpp` | WiFi credentials (SSID / passphrase) plus an on/off flag, persisted in their own NVS namespace (`net_cfg`). Deliberately **not** Modbus registers — see §5.1. |
 | `NetworkManager` | `NetworkManager.h/.cpp`, `NetworkStatus.h` | The WiFi station: connects from `NetworkConfig`, auto-reconnects (1 Hz watchdog + `setAutoReconnect`), publishes mDNS `watertank.local`, and reports the live link state to the console. |
+| `ModbusTcpServer` | `ModbusTcpServer.h/.cpp` | **Spike** — a minimal Modbus TCP (port 502) server serving the *same* register image as the RTU driver (read-only, FC 03/04) from its own task. See §5.3. |
+| `CommsWatchdog` | `CommsWatchdog.h/.cpp` | Optional restart when no Modbus master has read the device for N minutes. Arms only after the first served read and never persists that fact, so a missing master costs **exactly one** reboot instead of a loop. See §5.5. |
 | `NativeConsole` | `NativeConsole.h/.cpp`, `TransportMode.h` | The line protocol itself (framing + commands). Driven by `ConsoleProtocol`; always reachable on the USB debug console (UART0), which is what makes it the escape hatch back to Modbus. |
 | Rules | `*Rule.h/.cpp` in `src/` and `include/` | Individual heating strategies (see §4). |
 
@@ -348,6 +350,134 @@ NET?                                 -> NET state=connected ip=192.168.1.42 rssi
 * mDNS publishes **`watertank.local`**, so the panel is reachable by name.
 * **Today the link only makes the device reachable** (ping/mDNS). It serves no HTTP yet — the REST
   API is the next step.
+* Scripted equivalent of all of the above (no monitor window needed):
+
+  ```powershell
+  # read-only look
+  .\tools\wifi_console.ps1 -Command 'PING','MODE?','WIFI?','NET?'
+
+  # change the network (overwrites SSID *and* passphrase) and watch it reconnect
+  .\tools\wifi_console.ps1 -Command 'WIFI SET MyNet super-secret','WIFI ON' -Watch 15
+
+  # over the RS485 dongle instead — only valid while the transport mode is `serial`
+  .\tools\wifi_console.ps1 -Port COM5 -Baud 9600 -Command 'WIFI?'
+  ```
+
+
+### 5.3 Modbus TCP spike (port 502)
+
+A second transport over the **same** register image: `ModbusTcpServer` reads through `ModbusDriver`
+(`readInputRegister` / `readHoldingRegister`), so nothing is duplicated and there is no second
+source of truth to keep in sync.
+
+* Implemented: **FC 03** (read holding) and **FC 04** (read input), plus exception responses
+  `0x01` / `0x02` / `0x03`. That covers everything the adapter reads today.
+* Deliberately **not** implemented: writes (FC 06 / FC 16) and the remaining function codes. The
+  point of the spike is to prove the transport, not to ship it.
+* The request's unit id is **echoed**, so the adapter's `77` works unchanged.
+* It runs in its own task (`ModbusTcpTask`, core 0, priority 5) because the main loop blocks up to a
+  second in the rule-engine queue — far too slow for TCP. It binds the port only once WiFi is
+  connected and unbinds it if the link drops.
+* The input bank is otherwise republished only when an RTU frame arrives, so the server calls
+  `refreshInputRegisters()` before an input read; a TCP-only client therefore never sees stale masks.
+* An address that was never registered reads as `0` (the RTU library's behaviour) — the server does
+  not try to tell "not registered" from "registered and zero".
+* Verify with `tools/modbustcp_probe.ps1 -Target <ip>` — raw TCP, no adapter and no GoWater involved.
+
+> **Verified on hardware (2026-12-19).** Over WiFi (`home_office_salon`, `192.168.0.182`) the probe
+> returns real sensor data — `reg0 top: status 1, 21.5 C`, `running mask 0x0013`, `enabled mask
+> 0x0073`, `transport mode: 1` — so FC 03 and FC 04 both answer correctly, and the register content
+> matches what the RTU path reports.
+
+### 5.4 eModbus feasibility spike (`spikes/emodbus_probe/`)
+
+A **separate PlatformIO project** (its own `platformio.ini`, its own `.pio/`), so it cannot affect the
+main firmware. It answers the three migration questions with one sketch:
+
+1. `ModbusServerRTU` on UART2 with a **software** DE/RE pin (GPIO 18) — i.e. without the hardware
+   `UART_MODE_RS485_HALF_DUPLEX` the firmware uses today, since the two would fight over the pin.
+2. `ModbusServerWiFi` serving port 502 over the WiFi already configured in NVS.
+3. **One worker set** backing both transports — `ModbusServer` has *no* register store at all, only
+   `registerWorker(serverID, FC, MBSworker)`, so the callbacks can read the existing register image
+   directly. That is what removes the "second register bank" problem.
+
+It reads its credentials from the main firmware's own NVS namespace (`net_cfg`), so nothing has to be
+edited — flash the main firmware once and run `WIFI SET` / `WIFI ON` before this spike.
+
+```bash
+pio run -d spikes/emodbus_probe
+pio run -d spikes/emodbus_probe -t upload --upload-port COM4
+```
+
+Build notes (both cost real time, hence recorded):
+
+* `lib_deps = eModbus@^1.7.4` resolves to **1.7.7** and pulls `AsyncTCP 3.6.1`, `ESPAsyncTCP 2.0.0`
+  and `Ethernet` (a **git URL**, so a clean build needs network and git).
+* `lib_ignore = ESPAsyncTCP` is **required**: eModbus declares it with
+  `platforms: espressif8266`, but PlatformIO installs it for `espressif32` anyway and it does not
+  compile there (`interrupts.h` missing, `tcp_bind` signature mismatch). Our path
+  (`ModbusServerRTU` + `ModbusServerWiFi`) is synchronous and needs neither it nor the `*async`
+  headers.
+* Result: **RAM 13.8 % (45 256 B), Flash 22.4 % (750 333 B)** — comparable to the main firmware, which
+  reaches 24.6 % with `Modbus-Serial`, WiFi, the console and the hand-rolled TCP server.
+
+> **Verified on hardware (2026-12-19) — the spike passes all three questions.**
+>
+> | Check | Result |
+> | :--- | :--- |
+> | `ModbusServerRTU` with a **software** DE/RE pin on GPIO 18 | ✅ `4D 04 0C 76 F8 4F 9D 00 00 5A 5A 00 00 00 00 2B 13` from the RS485 dongle — CRC recomputed and matching, so the frame is well formed |
+> | `ModbusServerWiFi` on port 502 | ✅ MBAP `00 01 00 00 00 0F 4D 04 0C …` — identical payload to the RTU reply |
+> | **One worker set for both** | ✅ byte-identical data on both transports, FC 03 and FC 04 |
+>
+> WiFi came up from the credentials already in NVS (`net_cfg`), so the spike needs no editing.
+> Practical fallout: **the WiFi network is `192.168.0.0/24`**, not the `192.168.2.0/24` wired segment —
+> which is convenient, because the Docker host has `end0` on `192.168.0.7`, i.e. the same subnet.
+>
+> `tools/modbustcp_probe.ps1` had its own bug for a while, worth remembering: `-shl` on a `[byte]` is
+> evaluated in byte arithmetic and truncates (`0x76 -shl 8` = 0), so every high byte decoded as 0 and
+> the payload looked wrong although the wire was perfect. The fix casts to `[int]` **before** shifting.
+
+### 5.5 Comms watchdog (restart when the master goes silent)
+
+Optional, **off by default**, configured from the console. Two behaviours:
+
+```text
+WATCHDOG?          -> WATCHDOG mode=repeat timeout=60min armed=1 silent=3min
+WATCHDOG 60        -> OK mode=repeat timeout=60min     (<min> implies REPEAT, clamped 5…1440)
+WATCHDOG REPEAT    -> OK                              (repeat, keep the timeout)
+WATCHDOG ONCE      -> OK                              (once, keep the timeout)
+WATCHDOG OFF       -> OK                              (disable, timeout kept)
+```
+
+| Mode | Behaviour |
+| :--- | :--- |
+| **`repeat`** | The clock runs **from boot**. While nothing reads the device it restarts every `<min>` minutes, for as long as the silence lasts. Intended for "kick it until the master comes back". |
+| **`once`** | Arms on the first served read. A master that disappears costs **exactly one** reboot, then the device stays up and keeps heating. |
+
+* **Only a served Modbus TCP read counts as a heartbeat.** The RS485 bus also carries the energy
+  meters' traffic, so "any frame on the wire" would keep the watchdog alive forever; the RTU path is
+  therefore deliberately *not* a heartbeat.
+* **`repeat` cannot boot-loop**: the next interval starts in `begin()` at boot, so retries are never
+  tighter than the configured timeout, and power-cycling the board also buys a fresh interval.
+* **A reboot is not a shutdown.** The persisted rule policy is restored and the boiler is driven
+  again within a couple of seconds.
+* Settings live in NVS namespace `comms_wd` (`mode`, `minutes`) — outside the register map, like the
+  WiFi credentials, so nothing changes in the adapter or GoWater. The first revision's boolean
+  `enabled` key is migrated to `mode=once` on boot.
+
+> **Verified on hardware (2026-12-21).**
+> * `once`, timeout 5 min, one armed read, then silence → a single
+>   `[WATCHDOG] No Modbus read for 5 min - restarting (once mode …)` + `rst:0xc (RTC_SW_CPU_RST)`,
+>   and `armed=0` afterwards: one reboot, no loop.
+> * `repeat`, timeout 5 min, **never contacted at all** → restarts at ≈5 min, then again ≈5 min later
+>   (two consecutive captures, one restart each), with no boot loop in between. The opening of the
+>   capture shows no banner, confirming that opening the port does not reset the board and the clock
+>   really ran from the command.
+> * Migration check: after flashing the mode-based build, `WATCHDOG?` reported `mode=once` inherited
+>   from the old `enabled=true` key.
+
+This is **not** a hang watchdog: a wedged task also stops serving frames, but for a different reason
+and with a different cure (`esp_task_wdt`).
 
 ---
 

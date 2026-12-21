@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <functional>
 
+#include "CommsWatchdog.h"
 #include "NetworkStatus.h"
 #include "TransportMode.h"
 
@@ -34,7 +35,8 @@ class NativeConsole final {
         NativeConsole(NetworkConfig& networkConfig,
                       ModeProvider modeProvider,
                       ModeSwitchCallback switchTransport,
-                      NetworkStatusProvider networkStatus) noexcept;
+                      NetworkStatusProvider networkStatus,
+                      CommsWatchdog& watchdog) noexcept;
         ~NativeConsole() = default;
 
         NativeConsole(const NativeConsole&) = delete;
@@ -59,6 +61,7 @@ class NativeConsole final {
 
         void handleMode(const char* arguments, Print& out);
         void handleWifi(const char* arguments, Print& out);
+        void handleWatchdog(const char* arguments, Print& out);
         void handleNet(Print& out) const;
         void handleInfo(Print& out) const;
         void handleHelp(Print& out) const;
@@ -76,6 +79,7 @@ class NativeConsole final {
         ModeProvider _modeProvider;
         ModeSwitchCallback _switchTransport;
         NetworkStatusProvider _networkStatus;
+        CommsWatchdog& _watchdog;
 
         char _line[LINE_CAPACITY + 1];
         size_t _lineLength;

@@ -18,7 +18,8 @@ Application::Application() noexcept:
         _ruleEngine(_parameterRegistry),
         _networkManager(_networkConfig),
         _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _networkConfig,
-                       [this]() { return _networkManager.status(); }),
+                       [this]() { return _networkManager.status(); }, _commsWatchdog),
+        _tcpServer(_serialManager.modbusProtocol(), _commsWatchdog),
         _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
         _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
         _boilerController([this](float temperature, bool relay) { 
@@ -53,9 +54,11 @@ void Application::setup() {
         Log.noticeln("[APP] Starting sensor setup....");
         _parameterRegistry.begin();
         _networkConfig.begin();
+        _commsWatchdog.begin();
         _networkManager.begin();
         applyConfiguredLogLevel();
         _serialManager.begin();
+        _tcpServer.begin();
         _sensors.setup();
         _ruleEngine.init();
         _boilerController.toggleHeatPump(false);
@@ -132,5 +135,7 @@ void Application::processLoop() {
         // The WiFi watchdog rides the same 1 Hz tick: reconnect attempts and config
         // changes from the console are handled here.
         _networkManager.loop();
+        // Same tick: restart if no Modbus master has read us for the configured time.
+        _commsWatchdog.loop();
     }
 }

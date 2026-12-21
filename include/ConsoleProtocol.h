@@ -24,7 +24,7 @@ class ConsoleProtocol final : public ISerialProtocol {
         using NetworkStatusProvider = NativeConsole::NetworkStatusProvider;
 
         ConsoleProtocol(NetworkConfig& networkConfig, ModeProvider modeProvider,
-                        NetworkStatusProvider networkStatus) noexcept;
+                        NetworkStatusProvider networkStatus, CommsWatchdog& watchdog) noexcept;
         ~ConsoleProtocol() override = default;
 
         ConsoleProtocol(const ConsoleProtocol&) = delete;

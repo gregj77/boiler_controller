@@ -44,7 +44,8 @@ class SerialProtocolManager final {
         SerialProtocolManager(uint8_t slaveId, RuleEngine& ruleEngine,
                               ParameterRegistry& parameterRegistry,
                               NetworkConfig& networkConfig,
-                              ConsoleProtocol::NetworkStatusProvider networkStatus) noexcept;
+                              ConsoleProtocol::NetworkStatusProvider networkStatus,
+                              CommsWatchdog& watchdog) noexcept;
         ~SerialProtocolManager();
 
         SerialProtocolManager(const SerialProtocolManager&) = delete;
