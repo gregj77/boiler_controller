@@ -20,7 +20,7 @@ Application::Application() noexcept:
         _networkManager(_networkConfig),
         _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _registerImage, _networkConfig,
                        [this]() { return _networkManager.status(); }, _commsWatchdog),
-        _tcpServer(_registerImage, _commsWatchdog),
+        _tcpServer(_registerImage, _parameterRegistry, _ruleEngine, _commsWatchdog),
         _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
         _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
         _boilerController([this](float temperature, bool relay) { 

@@ -26,6 +26,15 @@ this file is what a **PLC / SCADA programmer** needs.
 | Supported function codes | `03` read holding, `04` read input, `06` write single, `16` (`0x10`) write multiple |
 | Word order | big-endian (standard Modbus) |
 
+> **Modbus TCP (second transport)** — the *same* register map is also served on **TCP port 502**
+> alongside the RS485 port, so a TCP master (e.g. the gRPC adapter) can talk to the device
+> without an RS485 bus. It supports the same function codes — `03`/`04` reads and `06`/`16`
+> writes — over a standard MBAP frame. The unit id in the MBAP header is ignored and echoed
+> back, so any value (77 is conventional) is accepted. Writes take the same path as RTU:
+> configuration registers (`200…334`) are validated by the parameter registry (a rejected
+> value is visible as `0xFFFF` in register 25) and holding `1000…1002` is the command block.
+> The device id (`21`/`22`) and the transport selector (`300`) are **not** writable over TCP.
+
 **What lives where:**
 
 | Address range | Access | Kind | Purpose |

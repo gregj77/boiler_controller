@@ -122,7 +122,7 @@ LED thresholds (`TemperatureDisplay.cpp`):
 | `ConsoleProtocol` | `ConsoleProtocol.h/.cpp` | The native console as an `ISerialProtocol` — a `MODE …` line only *records* a switch request. |
 | `NetworkConfig` | `NetworkConfig.h/.cpp` | WiFi credentials (SSID / passphrase) plus an on/off flag, persisted in their own NVS namespace (`net_cfg`). Deliberately **not** Modbus registers — see §5.1. |
 | `NetworkManager` | `NetworkManager.h/.cpp`, `NetworkStatus.h` | The WiFi station: connects from `NetworkConfig`, auto-reconnects (1 Hz watchdog + `setAutoReconnect`), publishes mDNS `watertank.local`, and reports the live link state to the console. |
-| `ModbusTcpServer` | `ModbusTcpServer.h/.cpp` | **Spike** — a minimal Modbus TCP (port 502) server serving the *same* register image as the RTU driver (read-only, FC 03/04) from its own task. See §5.3. |
+| `ModbusTcpServer` | `ModbusTcpServer.h/.cpp` | A Modbus TCP (port 502) server serving the *same* register image as the RTU driver (FC 03/04 reads + FC 06/16 writes) from its own task. See §5.3. |
 | `CommsWatchdog` | `CommsWatchdog.h/.cpp` | Optional restart when no Modbus master has read the device for N minutes. Arms only after the first served read and never persists that fact, so a missing master costs **exactly one** reboot instead of a loop. See §5.5. |
 | `NativeConsole` | `NativeConsole.h/.cpp`, `TransportMode.h` | The line protocol itself (framing + commands). Driven by `ConsoleProtocol`; always reachable on the USB debug console (UART0), which is what makes it the escape hatch back to Modbus. |
 | Rules | `*Rule.h/.cpp` in `src/` and `include/` | Individual heating strategies (see §4). |
@@ -364,16 +364,21 @@ NET?                                 -> NET state=connected ip=192.168.1.42 rssi
   ```
 
 
-### 5.3 Modbus TCP spike (port 502)
+### 5.3 Modbus TCP server (port 502)
 
 A second transport over the **same** register image: `ModbusTcpServer` reads the shared
-`RegisterImage` (`readInput` / `readHolding`), so nothing is duplicated and there is no second
-source of truth to keep in sync. The TCP path no longer goes through `ModbusDriver`.
+`RegisterImage` (`readInput` / `readHolding`) and writes through `ParameterRegistry`, so
+nothing is duplicated and there is no second source of truth to keep in sync. The TCP path
+does not go through `ModbusDriver`.
 
-* Implemented: **FC 03** (read holding) and **FC 04** (read input), plus exception responses
-  `0x01` / `0x02` / `0x03`. That covers everything the adapter reads today.
-* Deliberately **not** implemented: writes (FC 06 / FC 16) and the remaining function codes. The
-  point of the spike is to prove the transport, not to ship it.
+* Implemented: **FC 03** (read holding), **FC 04** (read input), **FC 06** (write single) and
+  **FC 16** (write multiple), plus exception responses `0x01` / `0x02` / `0x03`. That is the full
+  function set the adapter uses.
+* Writes follow the RTU driver's policy: configuration registers (`200…334`) go through
+  `ParameterRegistry::writeRegister()` (range + pair validation; a rejection is visible as
+  `0xFFFF` in register 25) and holding `1000…1002` is the command block, staged and dispatched to
+  the rule engine as a host command. The device id (`21`/`22`) and the transport selector (`300`)
+  are **not** writable over TCP, so a TCP master cannot switch the RS485 port.
 * The request's unit id is **echoed**, so the adapter's `77` works unchanged.
 * It runs in its own task (`ModbusTcpTask`, core 0, priority 5) because the main loop blocks up to a
   second in the rule-engine queue — far too slow for TCP. It binds the port only once WiFi is
@@ -456,8 +461,9 @@ WATCHDOG OFF       -> OK                              (disable, timeout kept)
 | **`repeat`** | The clock runs **from boot**. While nothing reads the device it restarts every `<min>` minutes, for as long as the silence lasts. Intended for "kick it until the master comes back". |
 | **`once`** | Arms on the first served read. A master that disappears costs **exactly one** reboot, then the device stays up and keeps heating. |
 
-* **Only a served Modbus TCP read counts as a heartbeat.** The RS485 bus also carries the energy
-  meters' traffic, so "any frame on the wire" would keep the watchdog alive forever; the RTU path is
+* **A served Modbus TCP request counts as a heartbeat** — a read (`buildRead`) as well as a write
+  (`buildWriteSingle` / `buildWriteMultiple`). The RS485 bus also carries the energy meters'
+  traffic, so "any frame on the wire" would keep the watchdog alive forever; the RTU path is
   therefore deliberately *not* a heartbeat.
 * **`repeat` cannot boot-loop**: the next interval starts in `begin()` at boot, so retries are never
   tighter than the configured timeout, and power-cycling the board also buys a fresh interval.

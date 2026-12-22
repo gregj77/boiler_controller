@@ -1,6 +1,10 @@
 #include "ModbusTcpServer.h"
 
+#include "ParameterRegistry.h"
 #include "RegisterImage.h"
+#include "RegisterMap.h"
+#include "RuleEngine.h"
+#include "RuleSetup.h"
 
 #include <ArduinoLog.h>
 
@@ -17,15 +21,21 @@ namespace {
     }
 }
 
-ModbusTcpServer::ModbusTcpServer(RegisterImage& registers, CommsWatchdog& watchdog) noexcept
+ModbusTcpServer::ModbusTcpServer(RegisterImage& registers,
+                                 ParameterRegistry& registry,
+                                 RuleEngine& engine,
+                                 CommsWatchdog& watchdog) noexcept
 : _registers(registers)
+, _registry(registry)
+, _engine(engine)
 , _watchdog(watchdog)
 , _server(PORT)
 , _client()
 , _taskStarted(false)
 , _listening(false)
 , _frame{}
-, _frameLength(0) {}
+, _frameLength(0)
+, _cmdBlock{0, 0, 0} {}
 
 ModbusTcpServer::~ModbusTcpServer() {
     stopListening();
@@ -170,11 +180,21 @@ size_t ModbusTcpServer::buildException(const uint8_t* request, uint8_t* response
 size_t ModbusTcpServer::buildFrame(const uint8_t* request, uint8_t* response) {
     const uint8_t function = request[MBAP_LENGTH];
 
-    if (function != FC_READ_HOLDING_REGISTERS && function != FC_READ_INPUT_REGISTERS) {
-        Log.warningln("[MBTCP] unsupported function 0x%X", function);
-        return buildException(request, response, function, EX_ILLEGAL_FUNCTION);
+    switch (function) {
+        case FC_READ_HOLDING_REGISTERS:
+        case FC_READ_INPUT_REGISTERS:
+            return buildRead(request, response, function);
+        case FC_WRITE_SINGLE_REGISTER:
+            return buildWriteSingle(request, response);
+        case FC_WRITE_MULTIPLE_REGISTERS:
+            return buildWriteMultiple(request, response);
+        default:
+            Log.warningln("[MBTCP] unsupported function 0x%X", function);
+            return buildException(request, response, function, EX_ILLEGAL_FUNCTION);
     }
+}
 
+size_t ModbusTcpServer::buildRead(const uint8_t* request, uint8_t* response, uint8_t function) {
     const uint16_t start = bigEndian16(request + MBAP_LENGTH + 1);
     const uint16_t quantity = bigEndian16(request + MBAP_LENGTH + 3);
 
@@ -209,4 +229,132 @@ size_t ModbusTcpServer::buildFrame(const uint8_t* request, uint8_t* response) {
     _watchdog.heartbeat();
 
     return MBAP_LENGTH + 2 + static_cast<size_t>(quantity) * 2;
+}
+
+size_t ModbusTcpServer::buildWriteSingle(const uint8_t* request, uint8_t* response) {
+    const uint16_t address = bigEndian16(request + MBAP_LENGTH + 1);
+    const uint16_t value   = bigEndian16(request + MBAP_LENGTH + 3);
+
+    if (!applyHoldingWrite(address, value)) {
+        Log.warningln("[MBTCP] FC06 illegal data address %u", address);
+        return buildException(request, response, FC_WRITE_SINGLE_REGISTER, EX_ILLEGAL_DATA_ADDRESS);
+    }
+
+    // FC06 echoes the request back verbatim (MBAP + unit + fc + address + value).
+    for (size_t index = 0; index < 12; ++index) {
+        response[index] = request[index];
+    }
+    response[2] = 0;
+    response[3] = 0;
+
+    // The command block is complete once the frame has been applied.
+    maybeDispatchCommand();
+
+    _watchdog.heartbeat();
+    return 12;
+}
+
+size_t ModbusTcpServer::buildWriteMultiple(const uint8_t* request, uint8_t* response) {
+    const uint16_t start     = bigEndian16(request + MBAP_LENGTH + 1);
+    const uint16_t quantity  = bigEndian16(request + MBAP_LENGTH + 3);
+    const uint8_t  byteCount = request[MBAP_LENGTH + 5];
+
+    // PDU: fc + addr(2) + qty(2) + byte count(1) + 2*qty data bytes.
+    if (quantity < 1 || quantity > 123 || byteCount != quantity * 2) {
+        Log.warningln("[MBTCP] FC16 illegal quantity %u / byte count %u", quantity, byteCount);
+        return buildException(request, response, FC_WRITE_MULTIPLE_REGISTERS, EX_ILLEGAL_DATA_VALUE);
+    }
+
+    // Validate the whole range first, so a partially-invalid frame changes nothing.
+    for (uint16_t index = 0; index < quantity; ++index) {
+        const uint16_t address = static_cast<uint16_t>(start + index);
+        if (!isCommandBlockAddress(address) && !isParameterAddress(address)) {
+            Log.warningln("[MBTCP] FC16 illegal data address %u", address);
+            return buildException(request, response, FC_WRITE_MULTIPLE_REGISTERS, EX_ILLEGAL_DATA_ADDRESS);
+        }
+    }
+
+    for (uint16_t index = 0; index < quantity; ++index) {
+        const uint16_t value = bigEndian16(request + MBAP_LENGTH + 6 + static_cast<size_t>(index) * 2);
+        applyHoldingWrite(static_cast<uint16_t>(start + index), value);
+    }
+
+    // FC16 response echoes the header and the write range (MBAP + unit + fc + addr + qty).
+    for (size_t index = 0; index < 12; ++index) {
+        response[index] = request[index];
+    }
+    response[2] = 0;
+    response[3] = 0;
+    // The MBAP length field must describe THIS response - unit + fc + addr + qty = 6 -
+    // not the request's PDU, which also carries the byte count and the payload data.
+    // Copying the request length made the master wait for bytes that never arrive.
+    writeBigEndian16(response + 4, 6);
+    response[6] = request[6];
+    response[7] = FC_WRITE_MULTIPLE_REGISTERS;
+
+    maybeDispatchCommand();
+
+    _watchdog.heartbeat();
+    return 12;
+}
+
+// ── holding-register write routing ─────────────────────────────────────────
+
+bool ModbusTcpServer::isCommandBlockAddress(uint16_t address) {
+    // The command block is 1000 (id) plus the two adjacent data words (1001, 1002).
+    // Take the larger of the two data registers as the block end so the check does
+    // not depend on which one is named HIGH and which LOW.
+    const uint16_t blockEnd = registermap::CMD_HIGH_REG > registermap::CMD_LOW_REG
+                            ? registermap::CMD_HIGH_REG : registermap::CMD_LOW_REG;
+    return address >= registermap::CMD_TYPE_REG && address <= blockEnd;
+}
+
+bool ModbusTcpServer::isParameterAddress(uint16_t address) const {
+    const size_t count = _registry.getParameterCount();
+    for (size_t index = 0; index < count; ++index) {
+        if (_registry.getParameterAddress(index) == address) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ModbusTcpServer::applyHoldingWrite(uint16_t address, uint16_t value) {
+    if (isCommandBlockAddress(address)) {
+        _cmdBlock[address - registermap::CMD_TYPE_REG] = value;
+        return true;
+    }
+    if (isParameterAddress(address)) {
+        // Delegate to the registry, which validates the range, applies the pair
+        // rules and records a NACK in the config-write-status register (25) on
+        // rejection — exactly like the RTU path.
+        _registry.writeRegister(address, value);
+        return true;
+    }
+    // Device id, the transport selector and anything else are not writable over
+    // TCP (the console switch stays an RS485-only concern).
+    return false;
+}
+
+void ModbusTcpServer::maybeDispatchCommand() {
+    if (_cmdBlock[0] == 0) {
+        return;
+    }
+
+    Command cmd;
+    cmd.id = _cmdBlock[0];
+    // Assemble the 32-bit command data from the named registers (index = address -
+    // CMD_TYPE_REG), so the word order always matches ModbusDriver's RTU decode.
+    const uint32_t high = _cmdBlock[registermap::CMD_HIGH_REG - registermap::CMD_TYPE_REG];
+    const uint32_t low  = _cmdBlock[registermap::CMD_LOW_REG - registermap::CMD_TYPE_REG];
+    cmd.data = static_cast<int32_t>((high << 16) | low);
+
+    // Clear the staging exactly as the RTU driver clears its command registers, so
+    // a later partial write cannot re-fire a stale command.
+    _cmdBlock[0] = 0;
+    _cmdBlock[1] = 0;
+    _cmdBlock[2] = 0;
+
+    Log.traceln("[MBTCP] Received command: ID=%d, Data=%d", cmd.id, cmd.data);
+    _engine.dispatchHostCommand(cmd);
 }

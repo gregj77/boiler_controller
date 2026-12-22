@@ -15,8 +15,8 @@
 //  2   boiler relay                              200+ parameter block (ParameterRegistry)
 //  3   boiler temps (setpoint | given)           300  transport selector (RTU only)
 //  4   heating progress                          1000 command id
-//  5   heat-pump request count                   1001 command data low
-//  6   running rules mask                        1002 command data high
+//  5   heat-pump request count                   1001 command data high
+//  6   running rules mask                        1002 command data low
 //  7   enabled rules mask
 //  8..23  per-rule lifecycle state (8 + bit)
 //  24  config override mask (low half)
@@ -49,9 +49,13 @@ namespace registermap {
     // ── holding registers ──────────────────────────────────────────────────
     constexpr uint16_t DEVICE_ID_REGISTER = 21;   // 21 = 0, 22 = slave id
     constexpr uint16_t TRANSPORT_SELECTOR_REG = 300;  // RTU/console selector (read-model mirror)
+    // Command block (holding 1000..1002): command id plus the 32-bit command data
+    // as 1001 = high word, 1002 = low word. This is the original RS485 layout and
+    // the one the adapter (functions/watertank/payloads.kt) and
+    // communication_interface.md both document, so it must not be flipped.
     constexpr uint16_t CMD_TYPE_REG       = 1000;
-    constexpr uint16_t CMD_LOW_REG        = 1001;
-    constexpr uint16_t CMD_HIGH_REG       = 1002;
+    constexpr uint16_t CMD_HIGH_REG       = 1001;   // data high word
+    constexpr uint16_t CMD_LOW_REG        = 1002;   // data low word
 
     // ── encoding constants ─────────────────────────────────────────────────
     // "No demand" sentinel, in whole °C, shared by the setpoint and the value

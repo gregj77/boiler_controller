@@ -19,7 +19,7 @@
 //  OFF by default; both modes are configured from the console, never from the
 //  register map (same reasoning as the WiFi credentials).
 //
-//  Only a *served* Modbus TCP read counts as a heartbeat.  The RS485 bus also
+//  Only a *served* Modbus TCP request counts as a heartbeat (a read or a write).  The RS485 bus also
 //  carries the energy meters' traffic, so "any frame on the wire" would keep the
 //  watchdog alive forever — the RTU path is therefore not a heartbeat.
 //
