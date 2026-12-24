@@ -681,8 +681,8 @@ including the register it shows up in.
 | 329 | System / Display (16) | Top medium→high | u8 / °C | 55 | 55…99 | Top-probe `status` becomes `High`. Must be **> 328** |
 | 330 | System / Display (16) | Bottom cold→medium | u8 / °C | 25 | 25…99 | Bottom-probe `status` becomes `Medium` (reg 1). Must be **< 331** |
 | 331 | System / Display (16) | Bottom medium→high | u8 / °C | 35 | 35…99 | Bottom-probe `status` becomes `High`. Must be **> 330** |
-| 332 | System (16) | Sensor **top** offset | i16 / 0.1 °C | 0 | −100…100 | Calibration added to the top NTC reading **before** the plausibility check — moves reg 0, the LED status and every rule comparison (MinTemp, HighProd, LowTempBoost, the boiler emulation) |
-| 333 | System (16) | Sensor **bottom** offset | i16 / 0.1 °C | 0 | −100…100 | Same for the bottom probe (reg 1) |
+| 332 | System (16) | Sensor **top** offset | i16 / 0.1 °C | 0 | −200…200 | Calibration added to the top NTC reading **before** the plausibility check — moves reg 0, the LED status and every rule comparison (MinTemp, HighProd, LowTempBoost, the boiler emulation) |
+| 333 | System (16) | Sensor **bottom** offset | i16 / 0.1 °C | 0 | −200…200 | Same for the bottom probe (reg 1) |
 | 334 | System (16) | Log level | u8 / — | 5 | 0…6 | `ArduinoLog` verbosity on the **debug console** (UART0). Never affects the Modbus bus |
 
 > **The HighProd timing parameters interact** (checked in `HighProductionYieldRule`): the surplus has
@@ -729,8 +729,8 @@ NTC/resistor spread around 10 kΩ, probe placement and thermal gradient, self-he
 
 | Register | Sensor | Unit | Step | Range |
 | :--- | :--- | :--- | :--- | :--- |
-| 332 | tank **top** | 0.1 °C, signed | 0.1 °C | `−100…+100` |
-| 333 | tank **bottom** | 0.1 °C, signed | 0.1 °C | `−100…+100` |
+| 332 | tank **top** | 0.1 °C, signed | 0.1 °C | `−200…+200` |
+| 333 | tank **bottom** | 0.1 °C, signed | 0.1 °C | `−200…+200` |
 
 The value is tenths of a degree and **negatives travel as two's complement**, e.g. `−50` (−5.0 °C)
 on the wire is `0xFFCE`.

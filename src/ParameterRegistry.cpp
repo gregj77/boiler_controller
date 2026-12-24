@@ -36,10 +36,10 @@ const ParameterRegistry::ParameterDescriptor ParameterRegistry::DESCRIPTORS[DESC
     {249, ParameterBit::BOILER_CONTROL, 1,   30,     30,   255, false, "Boiler efficiency timeout"},
     {250, ParameterBit::BOILER_CONTROL, 2,   10,      0,    30, false, "Boiler heat offset"},
     // System / sensor calibration (bitpos 16, base 328, offsets 4..5).
-    // Signed tenths of a degree: +100 = +10.0 °C, -100 = -10.0 °C.
+    // Signed tenths of a degree: +200 = +20.0 °C, -200 = -20.0 °C.
     // NOTE: appended at the END on purpose — the row order above is load-bearing.
-    {332, ParameterBit::SYSTEM,         4,    0,   -100,   100, true,  "Sensor top offset (0.1C)"},
-    {333, ParameterBit::SYSTEM,         5,    0,   -100,   100, true,  "Sensor bottom offset (0.1C)"},
+    {332, ParameterBit::SYSTEM,         4,    0,   -200,   200, true,  "Sensor top offset (0.1C)"},
+    {333, ParameterBit::SYSTEM,         5,    0,   -200,   200, true,  "Sensor bottom offset (0.1C)"},
     // HotWaterBoost (bitpos 2, base 216).  Appended here as well, so the index of every
     // row above stays unchanged.
     {216, ParameterBit::HOT_WATER_BOOST, 0,  65,     25,    89, false, "HotWaterBoost target"},

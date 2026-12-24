@@ -47,8 +47,8 @@ struct BoilerControlParams {
 };
 
 struct SensorCalibParams {
-    int16_t topOffsetTenths;    // 0.1 °C [-100..100] added to the top NTC reading
-    int16_t bottomOffsetTenths; // 0.1 °C [-100..100] added to the bottom NTC reading
+    int16_t topOffsetTenths;    // 0.1 °C [-200..200] added to the top NTC reading
+    int16_t bottomOffsetTenths; // 0.1 °C [-200..200] added to the bottom NTC reading
 };
 
 struct SystemParams {
