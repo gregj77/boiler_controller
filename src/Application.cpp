@@ -114,9 +114,21 @@ void Application::processLoop() {
     _commDriver.onObservabilityData(_ruleEngine.getHeatingProgress(), _ruleEngine.getHeatPumpRequests());
     _commDriver.onBoilerTemperatures(_ruleEngine.getBoilerSetpoint(), _ruleEngine.getBoilerOutputTemp());
 
+    const uint32_t now = millis();
+
+    // Boiler sensor safety watchdog: the BoilerControlRule drives the MCP41010 while it runs,
+    // but when it is disabled / cancelled / tripped nobody refreshes the wiper.  The MCP41010
+    // stores its position in a volatile register, so a supply glitch could leave it at
+    // mid-scale (~45 °C) — which the boiler reads as a demand and fires on.  Re-assert the idle
+    // setting periodically to bound that risk.
+    if ((_ruleEngine.getRunningRulesMask() & BOILER_CONTROL_RULE_ID) == 0
+        && (now - _lastBoilerIdleRefresh) >= BOILER_IDLE_REFRESH_MS) {
+        _lastBoilerIdleRefresh = now;
+        _boilerController.setOutputTemperature(BOILER_IDLE_TEMP);
+    }
+
     // The log level is a config parameter (register 334): re-read it once a second so a
     // write from the master takes effect without a reboot.
-    const uint32_t now = millis();
     if (now - _lastLogLevelCheck >= 1000) {
         _lastLogLevelCheck = now;
         applyConfiguredLogLevel();

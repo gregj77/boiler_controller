@@ -29,8 +29,10 @@ class BoilerController final {
             {85.0f, 1074.0f},  {90.0f, 918.0f}
         };
 
-        float _currentTemp;
-        uint8_t _digitalOutputValue;        
+        // 90 °C / step 232 is the "off" sentinel (≈918 Ω); a defined power-on value keeps
+        // the boiler from ever seeing an uninitialised wiper position before the first write.
+        float _currentTemp = 90.0f;
+        uint8_t _digitalOutputValue = 232;        
         bool _relayEnabled = false; 
         BoilerStatusCallback _onStatusChanged;
 

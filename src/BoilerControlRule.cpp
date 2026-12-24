@@ -12,7 +12,8 @@ BoilerControlRule::BoilerControlRule(BoilerController& boilerController, const P
 : _boilerController(boilerController)
 , _registry(registry)
 , _stopProgressCode(0)
-, _hasSensorData(false) { 
+, _hasSensorData(false)
+, _lastMcpWrite(0) { 
     _activeRequests.reserve(8);
 }
 
@@ -28,6 +29,7 @@ void BoilerControlRule::onInit(ICommandDispatcher& dispatcher) {
     _heatingStartTime = 0;
     _stopProgressCode = 0;
     _hasSensorData = false;
+    _lastMcpWrite = 0;
 
     Log.noticeln("[BOILER_CTRL_RULE] Initialized, boiler set to idle temperature of %F °C", IDLE_TEMP);
 }
@@ -85,13 +87,23 @@ void BoilerControlRule::onTimer(ICommandDispatcher& dispatcher) {
     // heat (pot step 0) for the first seconds after a boot or a re-trigger.  Hold the idle
     // sentinel instead, which the boiler reads as "already hot, no demand".
     const float heatOffset = static_cast<float>(cfg.heatOffset);
+    // Per-installation calibration: the boiler's own ADC reads the emulated NTC a little
+    // low (MCP41010 wiper + part tolerance), so a positive offset nudges the value we feed
+    // it back up.  Applied only to the demand path — the idle sentinel stays the off value.
+    const float tempOffset = static_cast<float>(cfg.tempCalibrationC);
     const float emulatedOutputTemp = (hasHeatDemand() && _hasSensorData)
-                                   ? (_lastMeasuredTemp - heatOffset)
+                                   ? (_lastMeasuredTemp - heatOffset + tempOffset)
                                    : IDLE_TEMP;
 
-    if (std::abs(emulatedOutputTemp - _currentOutputTemperature) > 0.05f) {
+    const bool valueChanged = std::abs(emulatedOutputTemp - _currentOutputTemperature) > 0.05f;
+    // Periodic unconditional rewrite, so a wiper glitch cannot survive while the emulated
+    // temperature happens to be constant (see MCP_REFRESH_INTERVAL_MS).
+    const bool refreshDue = (now - _lastMcpWrite) >= MCP_REFRESH_INTERVAL_MS;
+
+    if (valueChanged || refreshDue) {
         _currentOutputTemperature = emulatedOutputTemp;
         _boilerController.setOutputTemperature(_currentOutputTemperature);
+        _lastMcpWrite = now;
     }
 
     int progress = utils::calculateProgress(_lastMeasuredTemp, _targetTemperature, _tempAtStartOfHeating);

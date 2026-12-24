@@ -46,3 +46,8 @@
 # debug information files
 *.dwo
 .aider*
+
+# Python (tools/)
+__pycache__/
+*.pyc
+

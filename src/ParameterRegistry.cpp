@@ -46,6 +46,9 @@ const ParameterRegistry::ParameterDescriptor ParameterRegistry::DESCRIPTORS[DESC
     // System / diagnostics (bitpos 16, base 328, offset 6).  Appended last, like the two
     // rows above, so the index of every earlier row stays put.
     {334, ParameterBit::SYSTEM,         6,    5,      0,     6, false, "System log level"},
+    // BoilerControl (bitpos 6, base 248, offset 3).  Appended last (like the rows above), so
+    // the index of every earlier row stays put — validatePairs() indexes rows by position.
+    {251, ParameterBit::BOILER_CONTROL, 3,    0,    -10,    10, true,  "Boiler sensor calib"},
 };
 
 namespace {
@@ -387,6 +390,7 @@ BoilerControlParams ParameterRegistry::getConfig<BoilerControlParams>(uint32_t r
         cfg.sensorTimeout     = static_cast<uint8_t>(_values[14]);
         cfg.efficiencyTimeout = static_cast<uint8_t>(_values[15]);
         cfg.heatOffset        = static_cast<uint8_t>(_values[16]);
+        cfg.tempCalibrationC  = static_cast<int8_t>(_values[21]);
     }
     (void)ruleId;
     return cfg;

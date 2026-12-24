@@ -201,7 +201,9 @@ the requested setpoint directly (e.g. 65 °C) would tell the boiler "you are alr
 opposite way round:
 
 - **Heat demand active** (`_activeRequests` non-empty): emulate `top-probe − heat offset`.
-  The offset is a BoilerControl config parameter (register `250`, default **10 °C**). The
+  The offset is a BoilerControl config parameter (register `250`, default **10 °C**); a second
+  parameter (register `251`, default **0 °C**) trims the emulated value to cancel the MCP41010
+  wiper / part tolerance. The
   boiler always believes its output is that much colder than the tank, so it keeps a deficit
   and fires. As the tank warms the emulated value rises and the boiler throttles — a natural,
   self-limiting closed loop.
@@ -330,7 +332,7 @@ written by a different layout — there is no migration path:
 | Namespace | Revision key | Current | Holds |
 | :--- | :--- | :--- | :--- |
 | `boiler_rules` | `ver` | `2` | enabled / completed / tripped / stopped rule masks |
-| `boiler_cfg` | `cfgver` | `3` | one key per config register (`v<address>`) |
+| `boiler_cfg` | `cfgver` | `4` | one key per config register (`v<address>`) |
 
 At boot the stored revision is compared with `NVS_LAYOUT_VERSION`. If they differ the whole
 namespace is **erased** and rebuilt from the compiled defaults. Config keys are derived from the
@@ -373,7 +375,8 @@ esp32_test02/
 │   └── Utils.cpp
 ├── include/              # Headers (.h) mirroring src/
 ├── lib/                  # (empty) project-local libraries
-└── test/                 # (empty) unit tests
+├── test/                 # (empty) unit tests
+└── tools/                # Python RS485 / Modbus RTU CLI (see tools/README.md)
 ```
 
 ---

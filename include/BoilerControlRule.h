@@ -12,6 +12,13 @@ class BoilerControlRule final : public IRule {
     private:
         static constexpr float IDLE_TEMP = static_cast<float>(InternalCommandID::CMD_BOILER_OFF);
 
+        // Re-issue the MCP41010 setting at least this often even when the emulated
+        // temperature has not changed.  The digital pot keeps its wiper position in a
+        // volatile register: a supply glitch can reset it to mid-scale (~5 kΩ ≈ 45 °C),
+        // which the boiler reads as a real heat demand and fires on.  A periodic
+        // unconditional write bounds how long such a stale setting can survive.
+        static constexpr uint32_t MCP_REFRESH_INTERVAL_MS = 5000;
+
         // While a heat demand is active the boiler's emulated NTC sensor is driven to
         // (top-probe reading - heat offset), so the boiler always sees a deficit and keeps
         // firing (modulating with the tank temperature). The offset is the configurable
@@ -33,6 +40,7 @@ class BoilerControlRule final : public IRule {
 
         uint32_t _lastSensorUpdate;
         uint32_t _heatingStartTime;
+        uint32_t _lastMcpWrite;
 
         float _lastMeasuredTemp;
         float _tempAtStartOfHeating;

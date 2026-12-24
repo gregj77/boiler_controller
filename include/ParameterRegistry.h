@@ -44,6 +44,9 @@ struct BoilerControlParams {
     uint8_t sensorTimeout;      // min [15..255]
     uint8_t efficiencyTimeout;  // min [30..255]
     uint8_t heatOffset;         // °C  [0..30] emulated sensor offset below the top probe
+    int8_t  tempCalibrationC;   // °C  [-10..10] added to the emulated sensor value to
+                                //              compensate the MCP41010 wiper / part tolerance
+                                //              (the boiler reading a couple of °C low)
 };
 
 struct SensorCalibParams {
@@ -132,13 +135,13 @@ class ParameterRegistry final {
             const char* name;
         };
 
-        static constexpr size_t   DESCRIPTOR_COUNT = 21;
+        static constexpr size_t   DESCRIPTOR_COUNT = 22;
         static const ParameterDescriptor DESCRIPTORS[DESCRIPTOR_COUNT];
         static constexpr const char* NVS_NAMESPACE = "boiler_cfg";
         // Bumped whenever the register layout changes — or a value range narrows — so
         // stale NVS overrides (keyed by register address) are discarded instead of
         // misapplied.
-        static constexpr uint16_t NVS_LAYOUT_VERSION = 3;
+        static constexpr uint16_t NVS_LAYOUT_VERSION = 4;
         static constexpr const char* NVS_VERSION_KEY = "cfgver";
 
         int  findDescriptor(uint16_t address) const;

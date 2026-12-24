@@ -22,6 +22,15 @@ private:
 
     uint32_t _lastLogLevelCheck = 0;
 
+    // Boiler sensor safety watchdog: when the BoilerControlRule is not running (disabled /
+    // cancelled / tripped) nobody else refreshes the MCP41010, whose wiper position lives in
+    // a volatile register.  Re-assert the idle setting at least this often, so a supply glitch
+    // cannot leave it at mid-scale (~45 °C) and make the boiler fire for no reason.
+    static constexpr uint16_t BOILER_CONTROL_RULE_ID = 1 << 6;
+    static constexpr float BOILER_IDLE_TEMP = static_cast<float>(InternalCommandID::CMD_BOILER_OFF);
+    static constexpr uint32_t BOILER_IDLE_REFRESH_MS = 10000;
+    uint32_t _lastBoilerIdleRefresh = 0;
+
     void applyConfiguredLogLevel();
 
 public:

@@ -83,8 +83,21 @@ void TemperatureSensor::Sensors::requireSensorUpdate() {
 
 
 void TemperatureSensor::checkReading(bool notifyOutput) {
-    float mv = analogReadMilliVolts(_srcPin);
-    
+    // Oversample the ADC: several fast reads averaged together cut the sensor noise by
+    // roughly sqrt(N).  Clearly out-of-range samples are dropped instead of averaged in,
+    // so a single glitch cannot pull the mean toward the rails; if *every* sample is out
+    // of range the mean stays 0 and the debounced error path below takes over.
+    float mv = 0.0f;
+    int validSamples = 0;
+    for (int i = 0; i < OVERSAMPLE_COUNT; ++i) {
+        const float sample = analogReadMilliVolts(_srcPin);
+        if (sample > 0.0f && sample < MAX_REF_VOLTAGE) {
+            mv += sample;
+            ++validSamples;
+        }
+    }
+    mv = (validSamples > 0) ? (mv / static_cast<float>(validSamples)) : 0.0f;
+
     if (mv <= 0 || mv >= MAX_REF_VOLTAGE) {
         // Debounce: one bad sample is ADC noise, not a dead probe.  Only after
         // INVALID_SAMPLES_BEFORE_ERROR consecutive failures is the error reported, so a single glitch

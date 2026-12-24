@@ -35,9 +35,17 @@ class TemperatureSensor final {
         static constexpr float R_SERIES = 10000; // serial resisotor's value
         static constexpr float MAX_REF_VOLTAGE = 3300; 
         static constexpr float T_KELVIN = 273.15;
-        static constexpr float ALPHA = 0.2f;
+        // Exponential-filter coefficient.  The probes sit on a slow thermal mass (a DHW
+        // tank), so a small alpha (long time constant) is right: it averages out the ADC
+        // noise that otherwise leaks straight into the boiler's emulated NTC and makes its
+        // displayed reading drift by a degree or two.  0.05 ≈ 20 s time constant.
+        static constexpr float ALPHA = 0.05f;
         static constexpr int READ_INTERVAL_MILLIS = 1000;
         static constexpr float CHANGE_DELTA = 0.5f;
+        // ADC oversampling: average this many fast reads per sample to knock the sensor
+        // noise down by roughly sqrt(N) before the exponential filter and the
+        // range/plausibility checks run.
+        static constexpr int OVERSAMPLE_COUNT = 8;
         // Consecutive invalid samples required before a probe is declared faulty.  One bad sample is
         // ADC noise; reporting it immediately would latch the boiler / heat-pump rules as `Tripped`
         // (and that latch survives reboots), so five consecutive failures are required.  While the

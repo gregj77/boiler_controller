@@ -122,7 +122,7 @@ givenToBoiler = value & 0x00FF    // emulated NTC value the boiler is being fed 
 | Field | Meaning | Values |
 | :--- | :--- | :--- |
 | high byte (**setpoint**) | the **request**: the hottest of all active boiler requests (e.g. LowTempBoost asking 36 °C while HotWaterBoost asks 65 °C) | `25…85`, or **`90` = no request** |
-| low byte (**givenToBoiler**) | what the boiler *thinks* it is producing: `top-probe − heat offset` (register `250`, default 10 °C) | `90` = idle/off, otherwise below the tank temperature |
+| low byte (**givenToBoiler**) | what the boiler *thinks* it is producing: `top-probe − heat offset` (register `250`, default 10 °C), plus the `251` sensor calibration | `90` = idle/off, otherwise below the tank temperature |
 
 * `90` is the **off sentinel in both fields**: with no heat demand the emulated sensor is driven to
   90 °C, so the boiler sees "already hot" and stops firing.
@@ -648,12 +648,12 @@ address = 200 + (bitpos * 8) + offset          bitpos 0…15  = rule groups
 | HighProd | 1 | 208 | 208…213 | 6 |
 | HotWaterBoost | 2 | 216 | 216 | 1 |
 | LowTempBoost | 4 | 232 | 232, 233 | 2 |
-| BoilerControl | 6 | 248 | 248, 249, 250 | 3 |
+| BoilerControl | 6 | 248 | 248…251 | 4 |
 | System (display + calibration + log level) | 16 | 328 | 328…334 | 7 |
 
 The block is **sparse**: addresses outside a group are not registered, so read one group per FC 03
 request (a range that spans a gap returns a Modbus exception `02`). 8-bit parameters occupy the low
-byte (high byte = 0); signed parameters (212, 213, 332, 333) travel as 16-bit two's complement, and
+byte (high byte = 0); signed parameters (212, 213, 251, 332, 333) travel as 16-bit two's complement, and
 the registry stores them as `int32` internally.
 
 ### 4.2 Parameter reference
@@ -677,6 +677,7 @@ including the register it shows up in.
 | 248 | BoilerControl (6) | Sensor timeout | u8 / min | 15 | 15…255 | `BoilerControlRule` safety: without a top-probe update for this long the boiler is driven to idle and the rule stops itself with `Tripped` (reg 14 = `4`, reg 4 = `0xFFFF`) |
 | 249 | BoilerControl (6) | Efficiency timeout | u8 / min | 30 | 30…255 | Safety: if the top probe has not risen by ≥ 1.5 °C within this time from the start of a cycle, the boiler is stopped and the rule stops itself with `Tripped` (assumed boiler fault) |
 | 250 | BoilerControl (6) | Heat offset | u8 / °C | 10 | 0…30 | Emulated NTC value = **top probe − this** (→ reg 3 low byte). `0` feeds the tank temperature itself, so the boiler sees no deficit and does not fire; higher = more aggressive firing |
+| 251 | BoilerControl (6) | Sensor calib | i16 / °C | 0 | −10…10 | Per-installation calibration **added to** the emulated NTC value fed to the boiler (→ reg 3 low byte). Compensates the MCP41010 wiper + part tolerance when the boiler reads the emulated sensor a little low: `+2` raises what the boiler sees by ≈ 2 °C |
 | 328 | System / Display (16) | Top cold→medium | u8 / °C | 35 | 35…99 | Top-probe `status` becomes `Medium` at ≥ this (the status field of reg 0). Must be **< 329** |
 | 329 | System / Display (16) | Top medium→high | u8 / °C | 55 | 55…99 | Top-probe `status` becomes `High`. Must be **> 328** |
 | 330 | System / Display (16) | Bottom cold→medium | u8 / °C | 25 | 25…99 | Bottom-probe `status` becomes `Medium` (reg 1). Must be **< 331** |
@@ -699,8 +700,8 @@ including the register it shows up in.
 
 * **Range** — each value must lie within its `[min…max]` range from §4.2. Several parameters accept
   values *below* their compiled default (heat offset `250`, watchdog `211`, targets `216`/`233`,
-  limits `200`/`208`, log level `334`), so read the table instead of assuming the default is the
-  floor.
+  limits `200`/`208`, log level `334`), and the signed parameters (`212`, `213`, `251`, `332`, `333`)
+  accept negatives, so read the table instead of assuming the default is the floor.
 * **Cross-parameter** — the lower value of a pair must be **strictly** smaller: `201 > 200`,
   `233 > 232`, `329 > 328`, `331 > 330`.
 * **Rejected** write → the register is reverted to its previous value and input register **25** reads
@@ -787,7 +788,7 @@ group, using the same bit positions as §4.1:
 | 1 | HighProd | 208…213 |
 | 2 | HotWaterBoost | 216 |
 | 4 | LowTempBoost | 232, 233 |
-| 6 | BoilerControl | 248…250 |
+| 6 | BoilerControl | 248…251 |
 | 16 | System | 328…334 (display thresholds, calibration, log level) |
 
 Handy masks (frames verified, see Recipe H): `0xFFFFFFFF` = everything, `0x0000FFFF` = all rule
