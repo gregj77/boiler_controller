@@ -58,6 +58,11 @@ struct SystemParams {
     uint8_t logLevel;           // ArduinoLog level [0..6]: 0 = silent, 6 = verbose
 };
 
+struct DebugParams {
+    uint8_t potStep;    // raw MCP41010 wiper step [0..255]
+    uint8_t relay;      // heat-pump relay override: 0 = off, 1 = on
+};
+
 // Bit positions used by the registry addressing scheme.  The space is split into
 // two 16-bit halves:
 //
@@ -78,6 +83,7 @@ namespace ParameterBit {
     constexpr uint16_t HOT_WATER_BOOST = 2;
     constexpr uint16_t LOW_TEMP_BOOST  = 4;
     constexpr uint16_t BOILER_CONTROL  = 6;
+    constexpr uint16_t DEBUG           = 7;    // DebugRule manual pot-step / relay override
     constexpr uint16_t SYSTEM          = 16;   // pseudo rule: display + sensor calibration
 
     // 32-bit: the system block starts at bit 16.
@@ -135,13 +141,13 @@ class ParameterRegistry final {
             const char* name;
         };
 
-        static constexpr size_t   DESCRIPTOR_COUNT = 22;
+        static constexpr size_t   DESCRIPTOR_COUNT = 24;
         static const ParameterDescriptor DESCRIPTORS[DESCRIPTOR_COUNT];
         static constexpr const char* NVS_NAMESPACE = "boiler_cfg";
         // Bumped whenever the register layout changes — or a value range narrows — so
         // stale NVS overrides (keyed by register address) are discarded instead of
         // misapplied.
-        static constexpr uint16_t NVS_LAYOUT_VERSION = 4;
+        static constexpr uint16_t NVS_LAYOUT_VERSION = 5;
         static constexpr const char* NVS_VERSION_KEY = "cfgver";
 
         int  findDescriptor(uint16_t address) const;
@@ -170,3 +176,4 @@ template<> BoilerControlParams ParameterRegistry::getConfig<BoilerControlParams>
 template<> SensorCalibParams    ParameterRegistry::getConfig<SensorCalibParams>(uint32_t ruleId) const;
 template<> HotWaterBoostParams  ParameterRegistry::getConfig<HotWaterBoostParams>(uint32_t ruleId) const;
 template<> SystemParams         ParameterRegistry::getConfig<SystemParams>(uint32_t ruleId) const;
+template<> DebugParams          ParameterRegistry::getConfig<DebugParams>(uint32_t ruleId) const;

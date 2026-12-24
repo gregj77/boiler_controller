@@ -1,5 +1,6 @@
 #include "RuleEngine.h"
 #include "ParameterRegistry.h"
+#include "RegisterImage.h"
 #include <ArduinoLog.h>
 #include <cstdio>
 #include <projdefs.h>
@@ -11,21 +12,19 @@ constexpr const char* RuleEngine::NVS_COMPLETED_KEY;
 constexpr const char* RuleEngine::NVS_TRIPPED_KEY;
 constexpr const char* RuleEngine::NVS_STOPPED_KEY;
 
-RuleEngine::RuleEngine(ParameterRegistry& parameterRegistry) noexcept
+RuleEngine::RuleEngine(ParameterRegistry& parameterRegistry,
+                       RegisterImage& registerImage) noexcept
      : _enabledRulesMask(0)
      , _runningRulesMask(0)
      , _completedMask(0)
      , _trippedMask(0)
      , _stoppedMask(0)
      , _lastRejectedHostCommand(0)
-     , _heatingProgress(0)
-     , _heatPumpRequests(0)
-     // Start at the 90 °C off sentinel ("no demand"): input register 3 is assembled from these two
-     // fields, so without it the very first reply would report 0 — which the boiler reads as
-     // "heat at maximum" — until the first command of a rule has been processed.
-     , _boilerSetpoint(static_cast<uint16_t>(InternalCommandID::CMD_BOILER_OFF))
-     , _boilerOutputTemp(static_cast<uint16_t>(InternalCommandID::CMD_BOILER_OFF))
      , _parameterRegistry(parameterRegistry)
+     // The register image starts the boiler status at the 90 °C off sentinel ("no
+     // demand"), so the very first reply does not report 0 °C, which the boiler
+     // would read as "heat at maximum".
+     , _image(registerImage)
      , _nvsReady(false) {
     for (uint8_t bit = 0; bit < RULE_BIT_COUNT; ++bit) {
         _ruleStates[bit] = RuleState::Disabled;
@@ -219,6 +218,22 @@ void RuleEngine::onProcessCommand() {
                 handleCancelRules(static_cast<uint16_t>(cmd.data));
                 break;
 
+            case CMD_DEBUG_OVERRIDE:
+                // Manual debug override: the debug rule takes exclusive control of the
+                // hardware.  Narrow the policy to just that rule, (re)start it from any
+                // latched state, and only then let it apply the pot step / relay state —
+                // after this pass the other rules' onStop() handlers have already
+                // released the relay and driven the pot to idle, so the debug values
+                // are the ones that survive.
+                handleSetRulesMask(DEBUG_RULE_ID);
+                handleTriggerRules(DEBUG_RULE_ID);
+                for (auto& slot : _rules) {
+                    if (slot.rule->getId() == DEBUG_RULE_ID && slot.isRunning()) {
+                        slot.rule->processCommand(cmd, *this);
+                    }
+                }
+                break;
+
             case CMD_CLEAR_CONFIG: {
                 // 32-bit: low half = rule config groups, high half = system groups.
                 const uint32_t mask = static_cast<uint32_t>(cmd.data);
@@ -233,27 +248,26 @@ void RuleEngine::onProcessCommand() {
                     int progress = cmd.data;
                     if (progress < 0) {
                         Log.warningln("[RULE_ENGINE] Received error code %d for boiler progress, check boiler status!", progress);
-                        _heatingProgress = 0xffff;
+                        _image.setHeatingProgress(0xffff);
                     } else {
-                        _heatingProgress = static_cast<uint16_t>(progress);
+                        _image.setHeatingProgress(static_cast<uint16_t>(progress));
                     }
-                    Log.verboseln("[RULE_ENGINE] Updated heating progress to %d", _heatingProgress);                
                 }
                 break;
 
             case CMD_HEAT_PUMP_REQUESTS:
-                _heatPumpRequests = static_cast<uint16_t>(cmd.data);
-                Log.verboseln("[RULE_ENGINE] Updated heat pump requests count to %d", _heatPumpRequests);
+                _image.setHeatPumpRequests(static_cast<uint16_t>(cmd.data));
+                Log.verboseln("[RULE_ENGINE] Updated heat pump requests count to %d", cmd.data);
                 break;
 
             case CMD_BOILER_SETPOINT:
-                _boilerSetpoint = static_cast<uint16_t>(cmd.data);
-                Log.verboseln("[RULE_ENGINE] Updated boiler setpoint to %d °C", _boilerSetpoint);
+                _image.setBoilerSetpoint(static_cast<uint16_t>(cmd.data));
+                Log.verboseln("[RULE_ENGINE] Updated boiler setpoint to %d °C", cmd.data);
                 break;
 
             case CMD_BOILER_OUTPUT:
-                _boilerOutputTemp = static_cast<uint16_t>(cmd.data);
-                Log.verboseln("[RULE_ENGINE] Updated boiler output temperature to %d °C", _boilerOutputTemp);
+                _image.setBoilerOutput(static_cast<uint16_t>(cmd.data));
+                Log.verboseln("[RULE_ENGINE] Updated boiler output temperature to %d °C", cmd.data);
                 break;
 
             default:

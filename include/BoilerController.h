@@ -33,7 +33,7 @@ class BoilerController final {
         // the boiler from ever seeing an uninitialised wiper position before the first write.
         float _currentTemp = 90.0f;
         uint8_t _digitalOutputValue = 232;        
-        bool _relayEnabled = false; 
+        bool _relayEnabled = false;
         BoilerStatusCallback _onStatusChanged;
 
     public:
@@ -41,9 +41,15 @@ class BoilerController final {
 
         void setOutputTemperature(float temperature);
 
+        // Raw MCP41010 wiper step (0..255), bypassing the °C -> resistance -> step
+        // mapping.  Used by DebugRule for manual hardware bring-up; the temperature
+        // mapping is not applied, so `_currentTemp` is left untouched.
+        void setOutputStep(uint8_t step);
+
         void toggleHeatPump(bool enable);
 
         float getOutputTemperature() const { return _currentTemp; }
+        uint8_t getOutputStep() const { return _digitalOutputValue; }
         bool isHeatPumpEnabled() const { return _relayEnabled; }
 
         BoilerController(const BoilerController&) = delete;

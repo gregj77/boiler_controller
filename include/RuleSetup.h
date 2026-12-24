@@ -24,10 +24,17 @@ enum HostCommandID : uint16_t {
     CMD_CLEAR_CONFIG            = 2,    // reset config overrides for the rules in the bitmask
     CMD_TRIGGER_RULE            = 3,    // enable + start the rules in the bitmask (data = mask)
     CMD_CANCEL_RULE             = 4,    // stop the rules in the bitmask, keep them enabled
+    CMD_DEBUG_OVERRIDE          = 5,    // manual debug: debug rule takes over (data unused)
     CMD_NOTIFY_ENERGY_BALANCE   = 102,  // grid power balance in W (external meter)
     CMD_TOP_SENSOR_ERROR        = 201,  // remote trip: emergency stop (also raised internally)
     CMD_BOTTOM_SENSOR_ERROR     = 202,  // remote trip: emergency stop (also raised internally)
 };
+
+// Rule bit owned by DebugRule (include/DebugRule.h).  The engine needs to know it
+// to implement CMD_DEBUG_OVERRIDE: the command makes this the only enabled rule
+// (every other rule is disabled) and then applies the pot step / relay state held
+// in the two debug config registers (256 / 257).
+constexpr uint16_t DEBUG_RULE_ID = 1u << 7;   // 0x0080
 
 enum InternalCommandID : uint16_t {
     CMD_RELAY_CTRL_ON           = 10,   // request heat-pump on (data = requester ID)
@@ -68,6 +75,7 @@ inline bool isHostCommand(uint16_t id) {
         case CMD_CLEAR_CONFIG:
         case CMD_TRIGGER_RULE:
         case CMD_CANCEL_RULE:
+        case CMD_DEBUG_OVERRIDE:
         case CMD_NOTIFY_ENERGY_BALANCE:
         case CMD_TOP_SENSOR_ERROR:
         case CMD_BOTTOM_SENSOR_ERROR:

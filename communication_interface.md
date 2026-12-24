@@ -13,6 +13,7 @@ this file is what a **PLC / SCADA programmer** needs.
 | [4. Configuration](#4-configuration-reference-fc-03--06--16) | Every parameter group, its range and what it is wired to |
 | [5. Raw protocol examples](#5-raw-protocol-examples) | Ready-to-copy frames |
 | [6. Troubleshooting](#6-troubleshooting-matrix) | Symptom → register to check → cause |
+| [7. Native serial console](#7-native-serial-console-transport-mode) | Switching the RS485 port between Modbus and a plain serial console |
 
 ## Connection
 
@@ -25,6 +26,15 @@ this file is what a **PLC / SCADA programmer** needs.
 | Supported function codes | `03` read holding, `04` read input, `06` write single, `16` (`0x10`) write multiple |
 | Word order | big-endian (standard Modbus) |
 
+> **Modbus TCP (second transport)** — the *same* register map is also served on **TCP port 502**
+> alongside the RS485 port, so a TCP master (e.g. the gRPC adapter) can talk to the device
+> without an RS485 bus. It supports the same function codes — `03`/`04` reads and `06`/`16`
+> writes — over a standard MBAP frame. The unit id in the MBAP header is ignored and echoed
+> back, so any value (77 is conventional) is accepted. Writes take the same path as RTU:
+> configuration registers (`200…334`) are validated by the parameter registry (a rejected
+> value is visible as `0xFFFF` in register 25) and holding `1000…1002` is the command block.
+> The device id (`21`/`22`) and the transport selector (`300`) are **not** writable over TCP.
+
 **What lives where:**
 
 | Address range | Access | Kind | Purpose |
@@ -36,6 +46,7 @@ this file is what a **PLC / SCADA programmer** needs.
 | `24…27` | FC 04 (read only) | input | config-override mask halves, config write status, last rejected command |
 | `21`, `22` | FC 03 / 06 | holding | device identification |
 | `200…334` | FC 03 / 06 / 16 | holding | configuration parameters (sparse: read each group separately) |
+| `300` | FC 03 / 06 / 16 | holding | **transport mode selector**: `0` = Modbus RTU, `1` = native serial console (see §4.10) |
 | `1000…1002` | FC 16 (write) | holding | command block |
 
 Every value is a single 16-bit register. Only two values are wider and therefore split across
@@ -217,6 +228,11 @@ back-to-back frames can merge and the answer is lost — a retry is then needed)
 both trunk ends, common ground, short stubs, and expect noise in a boiler room (VFDs) — it is rejected
 by the address + CRC check, but an occasional retry is normal.
 
+> **One more way to be a good neighbour:** when the transport mode is `serial` (§4.10) this device
+> sends **ASCII text** instead of Modbus replies. The other slaves discard it (foreign address, bad
+> CRC), but it is still traffic on their wire. Provision over the USB console, or with this device
+> alone on the trunk, and keep the native console off a bus that is in production.
+
 **Which slave is this?** `4D 11 F4 EC` (FC 11, Report Server ID) answers with the ID byte `77`, and
 `4D 03 00 15 00 02 DB C3` reads holding registers 21…22 = `0x0000, 0x004D`. Both are handy on a bus
 with several devices.
@@ -251,12 +267,13 @@ A rule ID is a single bit (`1 << bit`); the same value is the bit used in every 
 | 4 | `0x0010` | `LowTemperatureBoostRule` | **ON** | boiler | Requests register `233` when the top probe ≤ `232`; releases the request at ≥ `233` |
 | 5 | `0x0020` | `HeatPumpControlRule` | **ON** | **hardware aggregator** | Closes the relay while ≥ 1 request is active. Disabling it is a permanent **kill-switch** for the heat pump (§3.5) |
 | 6 | `0x0040` | `BoilerControlRule` | **ON** | **hardware aggregator** | Drives the emulated NTC sensor and the safety timeouts. Disabling it is a permanent **kill-switch** for the boiler (§3.5) |
-| 7…15 | — | spare rule slots | — | — | No rule behind them; their state registers read `0` |
+| 7 | `0x0080` | `DebugRule` | OFF | **hardware, manual** | Manual debug override: raw pot step (`256`) + relay (`257`). Entered alone with `CMD_DEBUG_OVERRIDE` (ID 5), which disables every other rule. Not for normal operation |
+| 8…15 | — | spare rule slots | — | — | No rule behind them; their state registers read `0` |
 | 16 | `0x00010000` | *system / pseudo-rule* | — | configuration | **Not a rule** — it is the config group for display thresholds, sensor calibration and the log level. Only meaningful as a `CMD_CLEAR_CONFIG` bit |
 
 > **State registers are `8 + bit`**: MinTemp `8`, HighProd `9`, HotWaterBoost `10`, Legionella `11`,
-> LowTempBoost `12`, HeatPumpControl `13`, BoilerControl `14`. Rule bits 7…15 have no rule behind
-> them, so registers `15…23` always read `0`.
+> LowTempBoost `12`, HeatPumpControl `13`, BoilerControl `14`, DebugOverride `15`. Rule bits 8…15
+> have no rule behind them, so registers `16…23` always read `0`.
 
 The boot default policy (`0x0073`) is MinTemp + HighProd + LowTempBoost + HeatPumpControl +
 BoilerControl. It applies only until the first mask is ever sent; after that the master's mask is
@@ -381,6 +398,7 @@ Procedure:
 | 2 | `CMD_CLEAR_CONFIG` | 32-bit group mask | Reset the selected config groups to their compiled defaults (see §4.7) |
 | 3 | `CMD_TRIGGER_RULE` | rule mask | **Start now** (enabling the rule if it was disabled / idle / latched). No-op for a rule that is already running. Persisted |
 | 4 | `CMD_CANCEL_RULE` | rule mask | **Stop, keep enabled** → the rule goes to `Idle` and can be triggered again. **Persisted**: it stays stopped across a reboot |
+| 5 | `CMD_DEBUG_OVERRIDE` | 0 | **Manual debug override** (`DebugRule`, bit 7): disable **every** other rule, start `DebugRule` alone and apply the pot step (`256`) + relay (`257`). Overwrites the policy — return to normal operation with `CMD_SET_RULES_MASK` (e.g. `0x0073`). Data is ignored |
 | 102 | `CMD_NOTIFY_ENERGY_BALANCE` | signed W | Feed the grid power balance to `HighProductionYieldRule`: **negative = export** (may start the heat pump), **positive = import** (stops/blocks it) |
 | 201 | `CMD_TOP_SENSOR_ERROR` | 0 | **Emergency stop** (remote trip) for the top probe |
 | 202 | `CMD_BOTTOM_SENSOR_ERROR` | 0 | **Emergency stop** (remote trip) for the bottom probe |
@@ -402,6 +420,7 @@ checking the cause).
 | `SET_RULES_MASK` (1) | set to the mask you send | newly enabled rules start (`Running`); newly disabled ones stop → `Disabled` | **cleared** when a bit is dropped, dropped latch included | yes |
 | `TRIGGER_RULE` (3) | bit is added (enabled) | starts the rule → `Running`; no-op if already running | cleared → the rule runs again | yes |
 | `CANCEL_RULE` (4) | unchanged | running rules stop → `Idle` | unchanged | **yes** (the rule stays stopped across a reboot) |
+| `DEBUG_OVERRIDE` (5) | set to `0x0080` only (every other rule disabled) | `DebugRule` starts → `Running`; all others → `Disabled` | cleared for every other rule | **yes** (the narrowed policy is persisted) |
 | `CLEAR_CONFIG` (2) | — | — | — | config overrides only (see §4.6) |
 
 Practical consequences:
@@ -538,6 +557,27 @@ Only the two aggregators (`HeatPumpControlRule` bit 5, `BoilerControlRule` bit 6
 nothing requests heat — a "service / manual mode" mask. Restore the default policy with `0x0073`
 (Recipe D).
 
+**J. Manual debug override — raw pot step + relay** — `CMD_DEBUG_OVERRIDE` (ID 5), `DebugRule` (bit 7)
+
+Two holding registers carry the values (**`256`** pot step `0…255`, **`257`** relay `0…1`); one command
+then applies them and, at the same time, disables every other rule:
+
+```
+Write pot step (256 = 100):   4D 06 01 00 00 64 87 D1
+Write relay on (257 = 1):     4D 06 01 01 00 01 16 3A
+Apply / take over (id 5):     4D 10 03 E8 00 03 06 00 05 00 00 00 00 4F 74
+Resp:                         4D 10 03 E8 00 03 0E 74
+
+Verify state (reg 15):        4D 04 00 0F 00 01 0F C5   -> ... 00 02 29 3F   (2 = Running)
+Verify policy (reg 7):        4D 04 00 07 00 01 8E 07   -> ... 00 80 B6 ... (0x0080, debug only)
+```
+
+Re-applying is just "write `256`/`257`, send `CMD_DEBUG_OVERRIDE` again" — the second trigger
+re-reads both registers. `ID 5` ignores its data word. To leave debug mode send your normal policy
+mask again (e.g. `0x0073`, Recipe D): the debug rule is stopped, the relay opens and the pot is
+driven back to the idle (90 °C) position. **Caution:** the narrowed policy is persisted, so a
+power-cycle while in debug leaves the device in debug until a new mask is sent.
+
 ### 3.5 Disabling an aggregator — hardware kill-switch
 
 Disabling bit `5` (`HeatPumpControlRule`) or bit `6` (`BoilerControlRule`) is a legitimate and
@@ -649,6 +689,7 @@ address = 200 + (bitpos * 8) + offset          bitpos 0…15  = rule groups
 | HotWaterBoost | 2 | 216 | 216 | 1 |
 | LowTempBoost | 4 | 232 | 232, 233 | 2 |
 | BoilerControl | 6 | 248 | 248…251 | 4 |
+| Debug | 7 | 256 | 256, 257 | 2 |
 | System (display + calibration + log level) | 16 | 328 | 328…334 | 7 |
 
 The block is **sparse**: addresses outside a group are not registered, so read one group per FC 03
@@ -678,6 +719,8 @@ including the register it shows up in.
 | 249 | BoilerControl (6) | Efficiency timeout | u8 / min | 30 | 30…255 | Safety: if the top probe has not risen by ≥ 1.5 °C within this time from the start of a cycle, the boiler is stopped and the rule stops itself with `Tripped` (assumed boiler fault) |
 | 250 | BoilerControl (6) | Heat offset | u8 / °C | 10 | 0…30 | Emulated NTC value = **top probe − this** (→ reg 3 low byte). `0` feeds the tank temperature itself, so the boiler sees no deficit and does not fire; higher = more aggressive firing |
 | 251 | BoilerControl (6) | Sensor calib | i16 / °C | 0 | −10…10 | Per-installation calibration **added to** the emulated NTC value fed to the boiler (→ reg 3 low byte). Compensates the MCP41010 wiper + part tolerance when the boiler reads the emulated sensor a little low: `+2` raises what the boiler sees by ≈ 2 °C |
+| 256 | Debug (7) | Pot step | u8 / step | 232 | 0…255 | `DebugRule` raw MCP41010 wiper step — **bypasses the °C mapping**. `0` = max firing (~25 °C), `232` ≈ 90 °C (boiler off), `255` = max resistance. Applied only while `DebugRule` is running (see `CMD_DEBUG_OVERRIDE`) |
+| 257 | Debug (7) | Relay state | u8 / — | 0 | 0…1 | `DebugRule` heat-pump relay override: `0` = off, `1` = on. Applied only while `DebugRule` is running |
 | 328 | System / Display (16) | Top cold→medium | u8 / °C | 35 | 35…99 | Top-probe `status` becomes `Medium` at ≥ this (the status field of reg 0). Must be **< 329** |
 | 329 | System / Display (16) | Top medium→high | u8 / °C | 55 | 55…99 | Top-probe `status` becomes `High`. Must be **> 328** |
 | 330 | System / Display (16) | Bottom cold→medium | u8 / °C | 25 | 25…99 | Bottom-probe `status` becomes `Medium` (reg 1). Must be **< 331** |
@@ -776,6 +819,8 @@ thermometer and write the **measured** difference, which may just as well be neg
   value can never come back holding something the new range would reject.
 * Rule lifecycle state (`enabled` / `completed` / `tripped`) is persisted in a **separate** namespace
   (`boiler_rules`); `CMD_CLEAR_CONFIG` does not touch it.
+* The **transport mode** (register `300`, §4.10) is persisted in a third namespace, `transport`
+  (key `mode`), so it is not affected by `CMD_CLEAR_CONFIG` either.
 
 ### 4.7 Reset to defaults — `CMD_CLEAR_CONFIG` group masks
 
@@ -789,6 +834,7 @@ group, using the same bit positions as §4.1:
 | 2 | HotWaterBoost | 216 |
 | 4 | LowTempBoost | 232, 233 |
 | 6 | BoilerControl | 248…251 |
+| 7 | Debug | 256, 257 |
 | 16 | System | 328…334 (display thresholds, calibration, log level) |
 
 Handy masks (frames verified, see Recipe H): `0xFFFFFFFF` = everything, `0x0000FFFF` = all rule
@@ -840,6 +886,42 @@ their compiled defaults and their bits disappear from registers 24 / 27.
 
 ---
 
+### 4.10 Transport mode — register 300
+
+The RS485 port carries **exactly one protocol at a time**. Register `300` selects which one:
+
+| Value | Mode | Behaviour |
+| ---: | :--- | :--- |
+| `0` | **Modbus RTU** (default) | normal slave operation — everything else in this document |
+| `1` | **native serial console** | the port speaks the line protocol of §7; Modbus is off |
+
+* **Write it like any parameter** — FC 06 (single) or FC 16 (multiple). The acknowledgement is
+  sent *before* the switch, so a master always gets a clean reply and does not retransmit into a
+  port that has already gone quiet. The write is only *reported* by the Modbus protocol
+  (`ModbusDriver::pendingSwitch()`) and applied by `SerialProtocolManager`, so the policy that
+  owns the port lives in exactly one place.
+* **Read it back** with FC 03 — the value always reflects the live mode, whoever changed it.
+* It is **persisted** in NVS (namespace `transport`, key `mode`), so the device comes back up in
+  the mode it was left in.
+* **Anything other than `1` is treated as `0`.** An unknown value can never leave the device
+  silent on a bus it is supposed to serve.
+* **Escape hatch:** the USB debug console (UART0, 115200 8N1) always speaks the §7 console, in
+  *every* mode. `MODE MODBUS` typed there returns the device to Modbus RTU even if register `300`
+  is wrong, the RS485 adapter died or the credentials were mistyped. **This is the reason the
+  toggle cannot brick the board.**
+* Register `300` is not a `ParameterRegistry` parameter: it sits in a gap of the sparse config
+  block, is not covered by `CMD_CLEAR_CONFIG`, and does not appear in the override masks.
+
+Verified frames:
+
+| Action | Frame |
+| :--- | :--- |
+| Read the selector | `4D 03 01 2C 00 01 4A 33` |
+| Switch to the native console | `4D 06 01 2C 00 01 86 33` |
+| Switch back to Modbus | `4D 06 01 2C 00 00 47 F3` |
+
+---
+
 ## 5. Raw protocol examples
 
 All frames below are for **slave 77 (`0x4D`)** with the **CRC already computed**, so they can be
@@ -888,6 +970,7 @@ Sample responses (values illustrative):
 | HotWaterBoost | `4D 03 00 D8 00 01 0A 3D` | 216 |
 | LowTempBoost | `4D 03 00 E8 00 02 4A 33` | 232…233 |
 | BoilerControl | `4D 03 00 F8 00 03 8A 36` | 248…250 |
+| Debug (pot + relay) | `4D 03 01 00 00 02 CB FB` | 256…257 |
 | System: display + calibration + log level | `4D 03 01 48 00 07 8B EE` | 328…334 |
 | Sensor calibration only | `4D 03 01 4C 00 02 0A 2C` | 332…333 |
 | Device identification | `4D 03 00 15 00 02 DB C3` | 21…22 (constant 0 + slave ID) |
@@ -902,6 +985,9 @@ Sample responses (values illustrative):
 | 216 = 65 °C | `4D 06 00 D8 00 41 C7 CD` |
 | 233 = 36 °C | `4D 06 00 E9 00 24 56 29` |
 | 250 = 15 °C | `4D 06 00 FA 00 0F E7 F3` |
+| 256 = 100 (debug pot step) | `4D 06 01 00 00 64 87 D1` |
+| 256 = 0 (debug pot, max firing) | `4D 06 01 00 00 00 86 3A` |
+| 257 = 1 (debug relay on) | `4D 06 01 01 00 01 16 3A` |
 | 332 = +5.0 °C | `4D 06 01 4C 00 32 C6 38` |
 | 333 = −5.0 °C | `4D 06 01 4D FF CE D6 49` |
 | 334 = 6 (VERBOSE) | `4D 06 01 4E 00 06 66 2F` |
@@ -917,6 +1003,8 @@ Sample responses (values illustrative):
 | `TRIGGER_RULE` `0x0008` (Legionella) | `4D 10 03 E8 00 03 06 00 03 00 00 00 08 C6 B2` |
 | `TRIGGER_RULE` `0x0060` (both aggregators) | `4D 10 03 E8 00 03 06 00 03 00 00 00 60 C7 5C` |
 | `CANCEL_RULE` `0x0008` | `4D 10 03 E8 00 03 06 00 04 00 00 00 08 73 72` |
+| `DEBUG_OVERRIDE` (ID 5, takes over) | `4D 10 03 E8 00 03 06 00 05 00 00 00 00 4F 74` |
+| `SET_RULES_MASK` `0x0080` (debug only) | `4D 10 03 E8 00 03 06 00 01 00 00 00 80 BF 14` |
 | `CLEAR_CONFIG` all / rule groups / system / HighProd | `…00 02 FF FF FF FF FB 20` · `…00 02 00 00 FF FF FB 04` · `…00 02 00 01 00 00 AB 74` · `…00 02 00 00 00 02 7B 75` |
 | `NOTIFY_ENERGY_BALANCE` −700 W / +1500 W | `…00 66 FF FF FD 44 CB FB` · `…00 66 00 00 05 DC 89 B5` |
 | `TOP_SENSOR_ERROR` / `BOTTOM_SENSOR_ERROR` | `…00 C9 00 00 00 00 5F 64` · `…00 CA 00 00 00 00 1B 64` |
@@ -993,6 +1081,7 @@ order. The physical RS485 layer is the only part that needs a live master to con
 
 | Symptom | Read first | Likely cause / fix |
 | :--- | :--- | :--- |
+| **Device answers nothing at all on RS485** | holding reg `300` | transport mode is `serial` — the port is running the console (§7), not Modbus. Open the USB console and send `MODE MODBUS`, or write `300` = `0` from another master |
 | FC 06 reply looks fine but the value did not change | input reg 25 + read-back | rejected by range or pair validation (reg 25 = `0xFFFF`) — the register was reverted |
 | A rule will not restart | reg `8 + bit` = 3 or 4 | `Completed` / `Tripped` latch → `CMD_TRIGGER_RULE` with its bit |
 | A rule never runs at all | reg 7 bit, reg `8 + bit` = 0 | disabled by policy → `CMD_SET_RULES_MASK` with its bit set |
@@ -1009,6 +1098,126 @@ order. The physical RS485 layer is the only part that needs a live master to con
 | Nothing happens after enabling a rule | reg 7 | the aggregators (bits 5, 6) are disabled — re-enable them (mask `0x0060` or the default `0x0073`) |
 | Behaviour changed after a firmware update | regs 24 / 27 | the layout version guard discarded the stored config overrides and/or rule masks — re-apply them |
 | Relay/pot never moves although the demand rules are `Running` | regs 13 / 14 (= `0`), reg 2, reg 5 | an aggregator is disabled — an active **kill-switch** (§3.5); re-enable it with `CMD_SET_RULES_MASK` including bit 5/6 |
+| Debug override seems to do nothing | reg 15, reg 7, reg 1000 | `CMD_DEBUG_OVERRIDE` (ID 5) not consumed (reg 1000 ≠ 0) or the debug rule was not enabled; check reg 15 = `2` (`Running`) and reg 7 = `0x0080` |
+| All normal rules stopped after a debug session | reg 7 | `CMD_DEBUG_OVERRIDE` narrowed the policy to `0x0080`; send your normal mask (e.g. `0x0073`) to restore |
+
+---
+
+## 7. Native serial console (transport mode)
+
+With holding register `300` = `1` (§4.10) the RS485 port stops speaking Modbus and runs a plain
+**line-based ASCII console**. The very same console is *always* available on the **USB debug
+console** (UART0) — that is the escape hatch back to Modbus. Both are the same code
+(`NativeConsole`, driven by `ConsoleProtocol` inside `SerialProtocolManager`); on UART0 it is only
+polled when bytes are actually waiting, so an idle poll cannot disturb a half-typed RS485 line.
+
+* Line format: ASCII, terminated by **`CR`, `LF` or `CRLF`** — Windows terminals differ in what
+  they send (PuTTY a bare CR, PlatformIO's monitor a bare LF, "Both NL & CR" a CRLF). The **command
+  word** is case-insensitive; the **arguments are passed through verbatim** (an SSID / passphrase
+  keeps its case).
+* Serial format: **9600 8N1** on RS485 — the same settings Modbus uses, so nothing has to be
+  reconfigured when the mode flips. The USB console runs at **115200 8N1**.
+* The RS485 driver-enable is handled by the UART hardware, so console replies leave the port
+  correctly without any extra code.
+* Maximum line length is **160 bytes**; a longer line is answered with `ERR line-too-long` and
+  discarded.
+* Nothing is transmitted until a command arrives — an idle device in this mode is silent.
+
+| Command | Reply | Effect |
+| :--- | :--- | :--- |
+| `PING` | `PONG` | liveness check |
+| `HELP` (or `?`) | command list | — |
+| `INFO` | `INFO device=… mode=… ssid=… net=… ip=…` | device / transport / network summary |
+| `MODE?` | `MODE=modbus` or `MODE=serial` | current transport mode |
+| `MODE MODBUS` | `OK switching-to-modbus` | RS485 port back to Modbus RTU (register `300` → `0`) |
+| `MODE SERIAL` | `OK switching-to-serial` | RS485 port to this console (register `300` → `1`) |
+| `WIFI?` | `WIFI ssid=… passphrase=set\|empty enabled=0\|1 state=… ip=… rssi=…` | stored credentials (**never** the passphrase itself) + live link state |
+| `WIFI SET <ssid> <passphrase>` | `OK` / `ERR …` | store credentials — SSID `1…32` bytes without spaces, passphrase = the rest of the line (`0…63` bytes, spaces allowed) |
+| `WIFI CLEAR` | `OK` | forget the credentials and disable the link |
+| `WIFI ON` / `WIFI OFF` | `OK` | enable / disable the network link |
+| `NET?` | `NET state=… ip=… rssi=… host=…` | live link state and the mDNS name |
+| `WATCHDOG?` | `WATCHDOG mode=off\|once\|repeat timeout=<min>min armed=0\|1 silent=<min>min` | comms-watchdog state |
+| `WATCHDOG <minutes>` | `OK mode=repeat timeout=<min>min` | **repeat** every `<min>` while silent (clamped `5…1440`) |
+| `WATCHDOG ONCE` / `REPEAT` / `OFF` | `OK` | pick the mode, keep the timeout |
+| `REBOOT` | `OK rebooting` | restart the controller |
+
+Notes:
+
+* `MODE MODBUS` **answers first and switches second**, so the acknowledgement is always visible
+  before the port goes back to Modbus.
+* The WiFi credentials live in their own NVS namespace (`net_cfg`) and are **not** Modbus
+  registers — see README, *"Why the WiFi credentials are not Modbus registers"*. Storing them is
+  all this firmware does today; the WiFi link itself is a separate step.
+* Unknown command → `ERR unknown-command <TOKEN>`; unknown `WIFI` sub-command →
+  `ERR unknown-wifi-command <TOKEN>`; malformed `WIFI SET` → `ERR usage: WIFI SET …`.
+
+### 7.1 Worked session
+
+Over the USB console (works in **every** mode — this is the recovery path):
+
+```
+> MODE?
+MODE=modbus
+> WIFI SET MyNet super secret passphrase
+OK
+> WIFI?
+WIFI ssid=MyNet passphrase=set enabled=0
+> WIFI ON
+OK
+> INFO
+INFO device=boiler_controller mode=modbus wifi=enabled ssid=MyNet
+> MODE MODBUS
+OK switching-to-modbus
+```
+
+Over RS485, after switching the port with `4D 06 01 2C 00 01 86 33`:
+
+```
+> MODE?
+MODE=serial
+> MODE MODBUS
+OK switching-to-modbus          <- the port is Modbus again after this line
+```
+
+### 7.2 Network (WiFi) setup
+
+The WiFi link lives in its own NVS namespace (`net_cfg`) and is managed by `NetworkManager`
+(station mode, auto-reconnect, mDNS). Nothing about it is a Modbus register — see README §5.1.
+
+```text
+> WIFI SET MyNet super-secret-pass
+OK
+> WIFI ON
+OK
+> NET?
+NET state=connected ip=192.168.1.42 rssi=-54 host=watertank.local
+```
+
+* **`WIFI SET` only stores the credentials.** The link follows within about a second: the manager
+  notices the change through a revision counter and applies it on its 1 Hz watchdog tick.
+* **Order does not matter** — `WIFI SET` then `WIFI ON`, or the other way round, both end up
+  connected once both are in place.
+* `state` is one of `disabled`, `idle` (enabled but no credentials), `connecting`, `connected`,
+  `no-ssid` (SSID not found), `auth-failed` (wrong passphrase), `lost` or `disconnected`.
+* **Every attempt is narrated on the console**, with the reason taken from the driver status:
+
+  ```text
+  I: [NET] Connecting to SSID 'MyNet' (passphrase set) - attempt 1, station MAC 2C:CF:67:77:96:48
+  W: [NET] Link state: authentication failed (check the passphrase)
+  W: [NET] Retrying (attempt 2, reason: authentication failed (check the passphrase))
+  I: [NET] Connected to SSID 'MyNet' (BSSID a4:2b:8c:11:22:33, RSSI -54 dBm)
+  I: [NET] Address: ip 192.168.1.42 mask 255.255.255.0, gateway 192.168.1.1, dns 192.168.1.1
+  I: [NET] mDNS responder up as watertank.local
+  ```
+
+  A state **change** is logged once (not once per tick), and the retry carries the attempt number,
+  so a wrong passphrase does not scroll the console away.
+* On connect the device announces itself over mDNS as **`watertank.local`**, so `ping watertank.local`
+  works from the LAN without knowing the address.
+* **What the link gives you today: reachability only.** The device joins the network and answers
+  ping/mDNS; it serves no HTTP yet — the REST API is a separate step.
+* The `1…32` byte SSID limit, the `0…63` byte passphrase limit and the "SSID must not contain
+  spaces" rule come from the command parser, not from 802.11.
 
 ---
 
