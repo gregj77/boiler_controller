@@ -9,6 +9,9 @@
 #include "NetworkConfig.h"
 #include "NetworkManager.h"
 #include "CommsWatchdog.h"
+#include "OtaManager.h"
+#include "OtaClient.h"
+#include "BootValidator.h"
 #include "ModbusTcpServer.h"
 #include <Arduino.h>
 #include <memory>
@@ -29,6 +32,18 @@ private:
     // Owned here because both the TCP server (heartbeat) and the console
     // (configuration) need it.
     CommsWatchdog _commsWatchdog;
+
+    // Over-the-air firmware update over WiFi; runs its own task and reads the link
+    // state directly, so it sits between the network link and the serial manager.
+    OtaManager _ota;
+
+    // Pull-style OTA from GoWater (HTTP): asks the agent API, downloads, verifies
+    // the SHA-256 and flashes. Its own task, like OtaManager.
+    OtaClient _otaClient;
+
+    // Confirms a freshly OTA-flashed image (ESP-IDF app rollback) once it has
+    // proven it boots and stays alive; a crashing image is rolled back for us.
+    BootValidator _bootValidator;
 
     SerialProtocolManager _serialManager;
 

@@ -14,6 +14,8 @@ class NetworkConfig;
 class ParameterRegistry;
 class RuleEngine;
 class RegisterImage;
+class OtaManager;
+class OtaClient;
 
 // ───────────────────────────────────────────────────────────────────────────
 //  SerialProtocolManager
@@ -47,7 +49,9 @@ class SerialProtocolManager final {
                               RegisterImage& registerImage,
                               NetworkConfig& networkConfig,
                               ConsoleProtocol::NetworkStatusProvider networkStatus,
-                              CommsWatchdog& watchdog) noexcept;
+                              CommsWatchdog& watchdog,
+                              OtaManager& ota,
+                              OtaClient& otaClient) noexcept;
         ~SerialProtocolManager();
 
         SerialProtocolManager(const SerialProtocolManager&) = delete;

@@ -489,6 +489,73 @@ WATCHDOG OFF       -> OK                              (disable, timeout kept)
 This is **not** a hang watchdog: a wedged task also stops serving frames, but for a different reason
 and with a different cure (`esp_task_wdt`).
 
+### 5.6 Over-the-air firmware update (ArduinoOTA push + GoWater pull)
+
+The firmware can be updated **over WiFi** — no USB cable needed (handy when the board sits in the
+plant room). `OtaManager` runs ArduinoOTA in its **own FreeRTOS task** (the main loop blocks up to a
+second in the rule queue, far too slow to service a transfer), waits for the WiFi link, re-arms after
+a reconnect and re-probes the link every 0.5 s while offline. The partition table already carries two
+app slots (`app0` / `app1` + `otadata`), so nothing has to be repartitioned.
+
+* **Password** — stored in NVS (namespace `ota`), set from the console: `OTA <passphrase>`, cleared
+  with `OTA CLEAR`, shown with `OTA`. ArduinoOTA only accepts a password *before* its first
+  `begin()`, so a change takes effect on the **next reboot** (the console says `OK reboot-to-apply`).
+* **mDNS** — `OtaManager` leaves mDNS to `NetworkManager` (`watertank.local`) and disables
+  ArduinoOTA's own mDNS (which would call `MDNS.begin()` a second time). Reach the device **by IP**,
+  or by the `.local` name where the OS resolves mDNS (e.g. with Bonjour).
+* **Upload** (PlatformIO, from the project root) — USB stays the default:
+
+  ```bash
+  pio run -t upload --upload-port 192.168.0.182 --upload-protocol espota
+  # if a password is set:
+  pio run -t upload --upload-port 192.168.0.182 --upload-protocol espota --upload-flags=--auth=<passphrase>
+  ```
+
+  The device listens on **UDP 3232** and reboots into the new image on success.
+* **Security** — the OTA port is open unless a password is set. **Set one**, and keep the device on a
+  trusted LAN. `tools/enter_download_mode.ps1` remains the recovery path if an OTA is interrupted.
+
+#### GoWater pull (fleet path)
+
+`OtaClient` asks GoWater's agent API whether a newer image is published
+(`GET /agent/v1/update?current=<version>` with the `X-Agent-Token` header). If so it downloads the
+payload over HTTP, verifies the **SHA-256**, flashes the inactive slot and reboots; on the next boot
+it reports its version (`POST /agent/v1/report`) — that report is what closes the loop. It runs in
+its own task and needs **no inbound connection** to the device (the device pulls).
+
+Console surface (settings persist in NVS namespace `ota`):
+
+| Command | Effect |
+| :--- | :--- |
+| `OTAPULL` | status: `url`, `token`, `auto`, `version`, `last` result |
+| `OTAPULL URL <base>` | agent base URL, e.g. `http://192.168.2.2:12189` (default); empty resets it |
+| `OTAPULL TOKEN <token>` | agent token (empty clears it) |
+| `OTAPULL AUTO ON\|OFF` | periodic check every 5 min (default off) |
+| `OTAPULL NOW` | check and update immediately |
+| `VERSION` | the compiled `FIRMWARE_VERSION` |
+
+* **Version** — `FIRMWARE_VERSION` in `include/FirmwareVersion.h` is the single source of truth (also
+  overridable with `-DFIRMWARE_VERSION='"1.3.0"'`, e.g. from a git tag). Use plain numeric SemVer
+  (`MAJOR.MINOR.PATCH[.BUILD]`) so GoWater orders it correctly, and upload the image under the very
+  same string.
+* **Safety guard** — a pull is skipped while a one-shot rule (`HOT_WATER_BOOST`, `LEGIONELLA`) is
+  running or the manual `DEBUG_OVERRIDE` owns the hardware, so a reboot cannot drop an in-progress
+  disinfection or a manual pot/relay setting.
+
+#### Rollback (bad-image recovery)
+
+The Arduino bootloader carries `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=1`, so an image written by an
+OTA update boots in the **pending-verification** state. `BootValidator` inspects the running
+partition on boot and, when an image is pending, confirms it
+(`esp_ota_mark_app_valid_cancel_rollback()`) once it has stayed alive for the 15 s health window.
+An image that crashes before that window resets the chip and the bootloader **reverts to the previous
+version automatically** on the following boot. A normal USB/first boot is already valid and needs no
+confirmation.
+
+> This also fixes images pushed with `espota`: without the confirmation an OTA-flashed image would
+> silently revert on the *next* reboot. A hang (no reset) is not covered by the window — there the
+> CommsWatchdog reboots, and USB / `tools/enter_download_mode.ps1` is the manual recovery.
+
 ---
 
 ## 6. Building and flashing

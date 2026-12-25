@@ -1139,6 +1139,15 @@ polled when bytes are actually waiting, so an idle poll cannot disturb a half-ty
 | `WATCHDOG?` | `WATCHDOG mode=off\|once\|repeat timeout=<min>min armed=0\|1 silent=<min>min` | comms-watchdog state |
 | `WATCHDOG <minutes>` | `OK mode=repeat timeout=<min>min` | **repeat** every `<min>` while silent (clamped `5…1440`) |
 | `WATCHDOG ONCE` / `REPEAT` / `OFF` | `OK` | pick the mode, keep the timeout |
+| `OTA` / `OTA?` | `OTA password=set\|empty` | over-the-air update password state |
+| `OTA <passphrase>` | `OK reboot-to-apply` / `ERR password-too-long` | store the OTA password (applies after a reboot) |
+| `OTA CLEAR` | `OK` | forget the OTA password |
+| `OTAPULL` / `OTAPULL ?` | `OTAPULL url=… token=set\|empty auto=on\|off version=… last=…` | GoWater pull-OTA status |
+| `OTAPULL URL <base>` | `OK` / `ERR invalid-url` | agent base URL (`http://host:port`; empty resets to the default) |
+| `OTAPULL TOKEN <token>` | `OK` / `ERR token-too-long` | agent token (empty clears it) |
+| `OTAPULL AUTO ON` / `OFF` | `OK auto=on\|off` | periodic automatic update check (every 5 min) |
+| `OTAPULL NOW` | `OK pull-requested` / `ERR busy` | check and update immediately |
+| `VERSION` | `VERSION firmware=<x.y.z>` | compiled firmware version |
 | `REBOOT` | `OK rebooting` | restart the controller |
 
 Notes:

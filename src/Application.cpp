@@ -18,8 +18,10 @@ Application::Application() noexcept:
         _registerImage(_parameterRegistry, static_cast<uint8_t>(SLAVE_ID)),
         _ruleEngine(_parameterRegistry, _registerImage),
         _networkManager(_networkConfig),
+        _ota(),
+        _otaClient(_registerImage),
         _serialManager(SLAVE_ID, _ruleEngine, _parameterRegistry, _registerImage, _networkConfig,
-                       [this]() { return _networkManager.status(); }, _commsWatchdog),
+                       [this]() { return _networkManager.status(); }, _commsWatchdog, _ota, _otaClient),
         _tcpServer(_registerImage, _parameterRegistry, _ruleEngine, _commsWatchdog),
         _topDisplay(TemperatureDisplay::createTopTemperatureDisplay(_parameterRegistry)),
         _bottomDisplay(TemperatureDisplay::createBottomTemperatureDisplay(_parameterRegistry)),
@@ -54,9 +56,12 @@ Application::Application() noexcept:
 void Application::setup() {
         Log.noticeln("[APP] Starting sensor setup....");
         _parameterRegistry.begin();
+        _bootValidator.begin();
         _networkConfig.begin();
         _commsWatchdog.begin();
         _networkManager.begin();
+        _ota.begin();
+        _otaClient.begin();
         applyConfiguredLogLevel();
         _serialManager.begin();
         _tcpServer.begin();
@@ -155,5 +160,7 @@ void Application::processLoop() {
         _networkManager.loop();
         // Same tick: restart if no Modbus master has read us for the configured time.
         _commsWatchdog.loop();
+        // And confirm a freshly OTA-flashed image once it has survived the health window.
+        _bootValidator.loop();
     }
 }

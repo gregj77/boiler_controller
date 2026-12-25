@@ -1,5 +1,8 @@
 #include "NativeConsole.h"
 #include "NetworkConfig.h"
+#include "OtaManager.h"
+#include "OtaClient.h"
+#include "FirmwareVersion.h"
 
 #include <ArduinoLog.h>
 #include <cctype>
@@ -21,12 +24,16 @@ NativeConsole::NativeConsole(NetworkConfig& networkConfig,
                              ModeProvider modeProvider,
                              ModeSwitchCallback switchTransport,
                              NetworkStatusProvider networkStatus,
-                             CommsWatchdog& watchdog) noexcept
+                             CommsWatchdog& watchdog,
+                             OtaManager& ota,
+                             OtaClient& otaClient) noexcept
 : _networkConfig(networkConfig)
 , _modeProvider(std::move(modeProvider))
 , _switchTransport(std::move(switchTransport))
 , _networkStatus(std::move(networkStatus))
 , _watchdog(watchdog)
+, _ota(ota)
+, _otaClient(otaClient)
 , _line{}
 , _lineLength(0)
 , _overflowed(false) {}
@@ -115,6 +122,13 @@ void NativeConsole::feedLine(const char* line, Print& out) {
         handleWatchdog(arguments, out);
     } else if (strcmp(command, "WIFI") == 0) {
         handleWifi(arguments, out);
+    } else if (strcmp(command, "OTA") == 0) {
+        handleOta(arguments, out);
+    } else if (strcmp(command, "OTAPULL") == 0) {
+        handleOtaPull(arguments, out);
+    } else if (strcmp(command, "VERSION") == 0) {
+        out.print("VERSION firmware=");
+        out.println(_otaClient.version());
     } else if (strcmp(command, "REBOOT") == 0) {
         out.println("OK rebooting");
         out.flush();
@@ -273,6 +287,95 @@ void NativeConsole::handleWatchdog(const char* arguments, Print& out) {
     out.println("min");
 }
 
+void NativeConsole::handleOta(const char* arguments, Print& out) {
+    char action[TOKEN_CAPACITY];
+    readToken(arguments, action, sizeof(action));
+
+    if (action[0] == '\0' || strcmp(action, "?") == 0) {
+        out.print("OTA password=");
+        out.println(_ota.hasPassword() ? "set" : "empty");
+        return;
+    }
+
+    if (strcmp(action, "CLEAR") == 0) {
+        _ota.clearPassword();
+        out.println("OK");
+        return;
+    }
+
+    // Anything after the keyword is the literal passphrase (spaces allowed, case kept).
+    const char* passphrase = skipSpaces(arguments);
+    if (_ota.setPassword(passphrase)) {
+        out.println("OK reboot-to-apply");
+    } else {
+        out.println("ERR password-too-long");
+    }
+}
+
+void NativeConsole::handleOtaPull(const char* arguments, Print& out) {
+    char action[TOKEN_CAPACITY];
+    const char* rest = readToken(arguments, action, sizeof(action));
+
+    if (action[0] == '\0' || strcmp(action, "?") == 0) {
+        out.print("OTAPULL url=");
+        out.print(_otaClient.baseUrl());
+        out.print(" token=");
+        out.print(_otaClient.hasToken() ? "set" : "empty");
+        out.print(" auto=");
+        out.print(_otaClient.autoEnabled() ? "on" : "off");
+        out.print(" version=");
+        out.print(_otaClient.version());
+        out.print(" last=");
+        out.println(_otaClient.lastResult());
+        return;
+    }
+
+    if (strcmp(action, "URL") == 0) {
+        const char* url = skipSpaces(rest);
+        if (url[0] == '\0') {
+            out.print("OTAPULL url=");
+            out.println(_otaClient.baseUrl());
+            return;
+        }
+        out.println(_otaClient.setBaseUrl(url) ? "OK" : "ERR invalid-url");
+        return;
+    }
+
+    if (strcmp(action, "TOKEN") == 0) {
+        out.println(_otaClient.setToken(skipSpaces(rest)) ? "OK" : "ERR token-too-long");
+        return;
+    }
+
+    if (strcmp(action, "AUTO") == 0) {
+        char value[TOKEN_CAPACITY];
+        readToken(rest, value, sizeof(value));
+        if (strcmp(value, "ON") == 0) {
+            _otaClient.setAuto(true);
+            out.println("OK auto=on");
+            return;
+        }
+        if (strcmp(value, "OFF") == 0) {
+            _otaClient.setAuto(false);
+            out.println("OK auto=off");
+            return;
+        }
+        out.println("ERR usage: OTAPULL AUTO ON|OFF");
+        return;
+    }
+
+    if (strcmp(action, "NOW") == 0) {
+        if (_otaClient.busy()) {
+            out.println("ERR busy");
+            return;
+        }
+        _otaClient.requestNow();
+        out.println("OK pull-requested");
+        return;
+    }
+
+    out.println("ERR usage: OTAPULL [? | URL <base> | TOKEN <token> | AUTO ON|OFF | NOW]");
+}
+
 void NativeConsole::handleNet(Print& out) const {
     const NetworkStatus status = networkStatus();
     out.print("NET state=");
@@ -287,7 +390,9 @@ void NativeConsole::handleNet(Print& out) const {
 
 void NativeConsole::handleInfo(Print& out) const {
     const NetworkStatus status = networkStatus();
-    out.print("INFO device=boiler_controller mode=");
+    out.print("INFO device=boiler_controller firmware=");
+    out.print(FIRMWARE_VERSION);
+    out.print(" mode=");
     out.print(transportModeName(_modeProvider ? _modeProvider() : TransportMode::Modbus));
     out.print(" ssid=");
     out.print(_networkConfig.hasCredentials() ? _networkConfig.ssid() : "-");
@@ -327,6 +432,14 @@ void NativeConsole::handleHelp(Print& out) const {
     out.println("  NET?                   -> live link: state, ip, rssi, mdns host");
     out.println("  WATCHDOG [<min>|ONCE|REPEAT|OFF]");
     out.println("                         -> restart if no Modbus read; <min> implies REPEAT");
+    out.println("  OTA <passphrase>       -> set the OTA update password (reboot to apply)");
+    out.println("  OTA | OTA CLEAR        -> show / clear the OTA (push) password");
+    out.println("  OTAPULL                -> GoWater pull-OTA status (url, token, auto, version)");
+    out.println("  OTAPULL URL <base>     -> agent base URL, e.g. http://192.168.2.2:12189");
+    out.println("  OTAPULL TOKEN <token>  -> agent token (empty clears it)");
+    out.println("  OTAPULL AUTO ON|OFF    -> periodic automatic update check");
+    out.println("  OTAPULL NOW            -> check and update immediately");
+    out.println("  VERSION                -> firmware version");
     out.println("  REBOOT                 -> restart the controller");
 }
 

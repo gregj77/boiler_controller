@@ -9,14 +9,16 @@ SerialProtocolManager::SerialProtocolManager(uint8_t slaveId, RuleEngine& ruleEn
                                              RegisterImage& registerImage,
                                              NetworkConfig& networkConfig,
                                              ConsoleProtocol::NetworkStatusProvider networkStatus,
-                                             CommsWatchdog& watchdog) noexcept
+                                             CommsWatchdog& watchdog,
+                                             OtaManager& ota,
+                                             OtaClient& otaClient) noexcept
 : _ruleEngine(ruleEngine)
 , _parameterRegistry(parameterRegistry)
 , _networkConfig(networkConfig)
 , _transport(Serial2, UART_PORT, RX_PIN, TX_PIN, DIR_PIN, BAUD_RATE)
 , _modbus(_transport.port(), slaveId, ruleEngine, parameterRegistry, registerImage)
 , _mode(TransportMode::Modbus)
-, _console(networkConfig, [this]() { return _mode; }, std::move(networkStatus), watchdog)
+, _console(networkConfig, [this]() { return _mode; }, std::move(networkStatus), watchdog, ota, otaClient)
 , _active(&_modbus)
 , _nvsReady(false) {}
 

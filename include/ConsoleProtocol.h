@@ -8,6 +8,8 @@
 #include "TransportMode.h"
 
 class NetworkConfig;
+class OtaManager;
+class OtaClient;
 
 // ───────────────────────────────────────────────────────────────────────────
 //  ConsoleProtocol
@@ -24,7 +26,8 @@ class ConsoleProtocol final : public ISerialProtocol {
         using NetworkStatusProvider = NativeConsole::NetworkStatusProvider;
 
         ConsoleProtocol(NetworkConfig& networkConfig, ModeProvider modeProvider,
-                        NetworkStatusProvider networkStatus, CommsWatchdog& watchdog) noexcept;
+                        NetworkStatusProvider networkStatus, CommsWatchdog& watchdog,
+                        OtaManager& ota, OtaClient& otaClient) noexcept;
         ~ConsoleProtocol() override = default;
 
         ConsoleProtocol(const ConsoleProtocol&) = delete;
