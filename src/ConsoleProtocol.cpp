@@ -5,12 +5,15 @@
 
 ConsoleProtocol::ConsoleProtocol(NetworkConfig& networkConfig, ModeProvider modeProvider,
                                  NetworkStatusProvider networkStatus,
-                                 CommsWatchdog& watchdog) noexcept
+                                 CommsWatchdog& watchdog, OtaManager& ota,
+                                 OtaClient& otaClient) noexcept
 : _console(networkConfig,
            std::move(modeProvider),
            [this](TransportMode mode) { _pending = protocolForMode(mode); },
            std::move(networkStatus),
-           watchdog)
+           watchdog,
+           ota,
+           otaClient)
 , _pending(SerialProtocolId::None) {}
 
 void ConsoleProtocol::begin() {

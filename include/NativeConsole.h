@@ -8,6 +8,8 @@
 #include "TransportMode.h"
 
 class NetworkConfig;
+class OtaManager;
+class OtaClient;
 
 // ───────────────────────────────────────────────────────────────────────────
 //  NativeConsole
@@ -36,7 +38,9 @@ class NativeConsole final {
                       ModeProvider modeProvider,
                       ModeSwitchCallback switchTransport,
                       NetworkStatusProvider networkStatus,
-                      CommsWatchdog& watchdog) noexcept;
+                      CommsWatchdog& watchdog,
+                      OtaManager& ota,
+                      OtaClient& otaClient) noexcept;
         ~NativeConsole() = default;
 
         NativeConsole(const NativeConsole&) = delete;
@@ -62,6 +66,8 @@ class NativeConsole final {
         void handleMode(const char* arguments, Print& out);
         void handleWifi(const char* arguments, Print& out);
         void handleWatchdog(const char* arguments, Print& out);
+        void handleOta(const char* arguments, Print& out);
+        void handleOtaPull(const char* arguments, Print& out);
         void handleNet(Print& out) const;
         void handleInfo(Print& out) const;
         void handleHelp(Print& out) const;
@@ -80,6 +86,8 @@ class NativeConsole final {
         ModeSwitchCallback _switchTransport;
         NetworkStatusProvider _networkStatus;
         CommsWatchdog& _watchdog;
+        OtaManager& _ota;
+        OtaClient& _otaClient;
 
         char _line[LINE_CAPACITY + 1];
         size_t _lineLength;

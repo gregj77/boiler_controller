@@ -19,8 +19,8 @@ Examples
   .\tools\wifi_console.ps1 -Reset -Watch 12
 #>
 param(
-    [string]$Port = 'COM4',
-    [int]$Baud = 115200,
+    [string]$Port = 'COM5',
+    [int]$Baud = 9600,
     [string[]]$Command,
     [int]$WaitMillis = 900,     # how long to collect the reply to one command
     [int]$Watch = 0,            # extra seconds of free-running log (boot banner, [NET] lines)
